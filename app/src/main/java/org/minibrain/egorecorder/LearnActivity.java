@@ -1,0 +1,607 @@
+package org.minibrain.egorecorder;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ImageFormat;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.SurfaceTexture;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.Image;
+import android.media.ImageReader;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.SystemClock;
+import android.util.Range;
+import android.util.Size;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Locale;
+import java.util.Random;
+
+/**
+ * Live learning: the phone learns to predict what its camera will see 0.2 s ahead,
+ * from the current view plus its own movement (gyroscope + accelerometer).
+ * Two brains learn side by side on the same moments: one knows the movement, one is blind to it.
+ */
+public class LearnActivity extends Activity implements SensorEventListener {
+    static final int K = 6;              // horizon in frames (≈0.2 s at 30 fps)
+    static final int MAXF = 1800;        // remembered frames (≈60 s)
+    static final int MAXI = 1 << 16;     // remembered IMU samples
+
+    // ---- UI
+    private TextureView preview;
+    private Dash dash;
+    private Button[] sizeBtns = new Button[3];
+    private Button pauseBtn;
+
+    // ---- camera
+    private CameraManager camMgr;
+    private CameraDevice camera;
+    private CameraCaptureSession session;
+    private ImageReader reader;
+    private int sensorOrientation = 90;
+    private HandlerThread camThread, sensThread;
+    private Handler camHandler, sensHandler;
+
+    // ---- sensors (ring buffers, guarded by imuLock)
+    private SensorManager sensMgr;
+    private final Object imuLock = new Object();
+    private final long[] gT = new long[MAXI], aT = new long[MAXI];
+    private final float[] gX = new float[MAXI], gY = new float[MAXI], gZ = new float[MAXI];
+    private final float[] aX = new float[MAXI], aY = new float[MAXI], aZ = new float[MAXI];
+    private long gN = 0, aN = 0;
+
+    // ---- frames (ring buffer, guarded by frameLock)
+    private final Object frameLock = new Object();
+    private float[][] frames = new float[MAXF][];
+    private final long[] frameT = new long[MAXF];
+    private long fN = 0;
+    private volatile int S = 32;
+
+    // ---- brains & training
+    private volatile int sizeIdx = 1;
+    private Brain motion, blind;
+    private Thread trainer;
+    private volatile boolean training = false, paused = false;
+    private final Random rnd = new Random();
+
+    // shared with the dashboard (written by the trainer thread)
+    static final class Snap {
+        float[] now, imagined, surprise, filters; int S, C1;
+        long steps; double sps; long frames; int size;
+        float[] hCopy = new float[0], hBlind = new float[0], hMotion = new float[0];
+        double eCopy, eBlind, eMotion; String msg = "Point the camera around and move. Learning starts after a few seconds.";
+    }
+    private volatile Snap snap = new Snap();
+
+    // ================================================================== lifecycle
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF0B110E);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setPadding(16, 16, 16, 8);
+        for (int i = 0; i < 3; i++) {
+            final int si = i;
+            Button bt = pill(Brain.SIZE_NAMES[i]);
+            bt.setOnClickListener(v -> switchSize(si));
+            sizeBtns[i] = bt;
+            top.addView(bt, new LinearLayout.LayoutParams(0, 120, 1));
+        }
+        Button rec = pill("Recorder");
+        rec.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class)));
+        top.addView(rec, new LinearLayout.LayoutParams(0, 120, 1.2f));
+        root.addView(top, new LinearLayout.LayoutParams(-1, -2));
+
+        FrameLayout pv = new FrameLayout(this);
+        preview = new TextureView(this);
+        pv.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+        int w = getResources().getDisplayMetrics().widthPixels;
+        root.addView(pv, new LinearLayout.LayoutParams(-1, (int) (w * 0.42f)));
+
+        dash = new Dash(this);
+        root.addView(dash, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setPadding(16, 8, 16, 24);
+        pauseBtn = pill("Pause learning");
+        pauseBtn.setOnClickListener(v -> { paused = !paused; pauseBtn.setText(paused ? "Resume learning" : "Pause learning"); });
+        Button reset = pill("New brain");
+        reset.setOnClickListener(v -> resetBrain());
+        bottom.addView(pauseBtn, new LinearLayout.LayoutParams(0, 130, 1));
+        bottom.addView(reset, new LinearLayout.LayoutParams(0, 130, 1));
+        root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
+        setContentView(root);
+
+        camMgr = (CameraManager) getSystemService(CAMERA_SERVICE);
+        sensMgr = (SensorManager) getSystemService(SENSOR_SERVICE);
+        sizeIdx = getPreferences(MODE_PRIVATE).getInt("size", 1);
+        markSize();
+    }
+
+    private Button pill(String text) {
+        Button bt = new Button(this);
+        bt.setText(text); bt.setAllCaps(false); bt.setTextSize(14); bt.setTextColor(Color.WHITE);
+        GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60); g.setColor(0xFF22302A);
+        bt.setBackground(g);
+        return bt;
+    }
+
+    private void markSize() {
+        for (int i = 0; i < 3; i++) {
+            GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60);
+            g.setColor(i == sizeIdx ? 0xFF3BE37F : 0xFF22302A);
+            sizeBtns[i].setBackground(g);
+            sizeBtns[i].setTextColor(i == sizeIdx ? 0xFF062014 : Color.WHITE);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        camThread = new HandlerThread("cam"); camThread.start(); camHandler = new Handler(camThread.getLooper());
+        sensThread = new HandlerThread("imu"); sensThread.start(); sensHandler = new Handler(sensThread.getLooper());
+        Sensor g = sensMgr.getDefaultSensor(Sensor.TYPE_GYROSCOPE), a = sensMgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        if (g != null) sensMgr.registerListener(this, g, SensorManager.SENSOR_DELAY_FASTEST, sensHandler);
+        if (a != null) sensMgr.registerListener(this, a, SensorManager.SENSOR_DELAY_FASTEST, sensHandler);
+        startBrains();
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+        else whenPreviewReady();
+    }
+
+    @Override public void onRequestPermissionsResult(int rc, String[] p, int[] r) {
+        if (r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) whenPreviewReady();
+    }
+
+    private void whenPreviewReady() {
+        if (preview.isAvailable()) openCamera();
+        else preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) { openCamera(); }
+            public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) { }
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return true; }
+            public void onSurfaceTextureUpdated(SurfaceTexture s) { }
+        });
+    }
+
+    @Override protected void onPause() {
+        stopBrains(true);
+        sensMgr.unregisterListener(this);
+        try { if (session != null) session.close(); } catch (Exception ignored) { }
+        if (camera != null) camera.close();
+        if (reader != null) reader.close();
+        session = null; camera = null; reader = null;
+        camThread.quitSafely(); sensThread.quitSafely();
+        super.onPause();
+    }
+
+    // ================================================================== camera
+    private void openCamera() {
+        try {
+            String id = null; CameraCharacteristics ch = null;
+            for (String c : camMgr.getCameraIdList()) {
+                CameraCharacteristics cc = camMgr.getCameraCharacteristics(c);
+                Integer f = cc.get(CameraCharacteristics.LENS_FACING);
+                if (f != null && f == CameraCharacteristics.LENS_FACING_BACK) { id = c; ch = cc; break; }
+            }
+            if (id == null) return;
+            Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            sensorOrientation = so == null ? 90 : so;
+            StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            Size ys = pick(map.getOutputSizes(ImageFormat.YUV_420_888), 320, 240);
+            reader = ImageReader.newInstance(ys.getWidth(), ys.getHeight(), ImageFormat.YUV_420_888, 4);
+            reader.setOnImageAvailableListener(this::onImage, camHandler);
+            final CameraCharacteristics chf = ch;
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
+            camMgr.openCamera(id, new CameraDevice.StateCallback() {
+                public void onOpened(CameraDevice d) { camera = d; startSession(chf, ys); }
+                public void onDisconnected(CameraDevice d) { d.close(); camera = null; }
+                public void onError(CameraDevice d, int e) { d.close(); camera = null; }
+            }, camHandler);
+        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+    }
+
+    private static Size pick(Size[] sizes, int w, int h) {
+        Size best = sizes[0]; long bs = Long.MAX_VALUE;
+        for (Size s : sizes) {
+            long sc = Math.abs((long) s.getWidth() * s.getHeight() - (long) w * h) + (s.getWidth() * 3 == s.getHeight() * 4 ? 0 : 100_000);
+            if (sc < bs) { bs = sc; best = s; }
+        }
+        return best;
+    }
+
+    private void startSession(CameraCharacteristics ch, Size ys) {
+        try {
+            SurfaceTexture st = preview.getSurfaceTexture();
+            st.setDefaultBufferSize(ys.getWidth(), ys.getHeight());
+            Surface prev = new Surface(st);
+            CaptureRequest.Builder rb = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            rb.addTarget(prev); rb.addTarget(reader.getSurface());
+            rb.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(30, 30));
+            rb.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+            int[] ois = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+            if (ois != null) for (int m : ois) if (m == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                rb.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
+            camera.createCaptureSession(Arrays.asList(prev, reader.getSurface()), new CameraCaptureSession.StateCallback() {
+                public void onConfigured(CameraCaptureSession s) {
+                    session = s;
+                    try { s.setRepeatingRequest(rb.build(), null, camHandler); } catch (Exception ignored) { }
+                }
+                public void onConfigureFailed(CameraCaptureSession s) { setMsg("Camera session failed"); }
+            }, camHandler);
+        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+    }
+
+    /** Camera frame → upright, centre-square, S×S grey image in [0,1]. */
+    private void onImage(ImageReader r) {
+        Image im = r.acquireNextImage();
+        if (im == null) return;
+        try {
+            int s = S;
+            Image.Plane yp = im.getPlanes()[0];
+            ByteBuffer buf = yp.getBuffer();
+            int rs = yp.getRowStride(), ps = yp.getPixelStride(), W = im.getWidth(), H = im.getHeight();
+            int side = Math.min(W, H), x0 = (W - side) / 2, y0 = (H - side) / 2;
+            float[] f = new float[s * s];
+            int step = Math.max(1, side / (s * 3));   // sample a 3×3 grid inside each cell
+            for (int oy = 0; oy < s; oy++) for (int ox = 0; ox < s; ox++) {
+                float acc = 0; int n = 0;
+                for (int jy = 0; jy < 3; jy++) for (int jx = 0; jx < 3; jx++) {
+                    // upright (portrait) coordinates u,v in [0,side)
+                    int u = (int) ((ox + (jx + 0.5f) / 3f) * side / s), v = (int) ((oy + (jy + 0.5f) / 3f) * side / s);
+                    int sx, sy;
+                    switch (sensorOrientation) {
+                        case 90: sx = v; sy = side - 1 - u; break;
+                        case 270: sx = side - 1 - v; sy = u; break;
+                        case 180: sx = side - 1 - u; sy = side - 1 - v; break;
+                        default: sx = u; sy = v;
+                    }
+                    acc += (buf.get((y0 + sy) * rs + (x0 + sx) * ps) & 0xFF); n++;
+                }
+                f[oy * s + ox] = acc / (n * 255f);
+            }
+            synchronized (frameLock) {
+                if (s != S) return;
+                int k = (int) (fN % MAXF);
+                frames[k] = f; frameT[k] = im.getTimestamp(); fN++;
+            }
+        } finally { im.close(); }
+    }
+
+    // ================================================================== IMU
+    @Override public void onSensorChanged(SensorEvent e) {
+        synchronized (imuLock) {
+            if (e.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+                int k = (int) (gN % MAXI); gT[k] = e.timestamp; gX[k] = e.values[0]; gY[k] = e.values[1]; gZ[k] = e.values[2]; gN++;
+            } else {
+                int k = (int) (aN % MAXI); aT[k] = e.timestamp; aX[k] = e.values[0]; aY[k] = e.values[1]; aZ[k] = e.values[2]; aN++;
+            }
+        }
+    }
+    @Override public void onAccuracyChanged(Sensor s, int a) { }
+
+    /** Movement between two frame times: integrated rotation (rad, ×4) and mean acceleration (g). Null if not covered yet. */
+    private float[] action(long t0, long t1) {
+        float[] a = new float[Brain.A];
+        synchronized (imuLock) {
+            if (gN == 0 || gT[(int) ((gN - 1) % MAXI)] < t1) return null;
+            long lo = Math.max(0, gN - MAXI);
+            if (gT[(int) (lo % MAXI)] > t0) return null;
+            long prev = -1;
+            for (long q = gN - 1; q >= lo; q--) {
+                int k = (int) (q % MAXI); long t = gT[k];
+                if (t <= t0) break;
+                if (t <= t1) {
+                    long tp = q > lo ? gT[(int) ((q - 1) % MAXI)] : t;
+                    float dt = Math.max(0, Math.min(t, t1) - Math.max(tp, t0)) * 1e-9f;
+                    a[0] += gX[k] * dt * 4; a[1] += gY[k] * dt * 4; a[2] += gZ[k] * dt * 4;
+                }
+            }
+            int n = 0; long la = Math.max(0, aN - MAXI);
+            for (long q = aN - 1; q >= la; q--) {
+                int k = (int) (q % MAXI); long t = aT[k];
+                if (t < t0) break;
+                if (t <= t1) { a[3] += aX[k]; a[4] += aY[k]; a[5] += aZ[k]; n++; }
+            }
+            if (n > 0) { a[3] /= n * 9.81f; a[4] /= n * 9.81f; a[5] /= n * 9.81f; }
+        }
+        return a;
+    }
+
+    // ================================================================== brains
+    private File brainFile(String kind) { return new File(getFilesDir(), "brain_" + kind + "_" + sizeIdx + ".bin"); }
+
+    private void startBrains() {
+        int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
+        S = Brain.SIZES[sizeIdx][0];
+        synchronized (frameLock) { frames = new float[MAXF][]; fN = 0; }
+        motion = new Brain(sizeIdx, 1, threads); blind = new Brain(sizeIdx, 1, threads);
+        Snap sn = new Snap();
+        long[] st = new long[1];
+        loadBrain(motion, "motion", st); loadBrain(blind, "blind", null);
+        float[][] h = loadHistory();
+        if (h != null) { sn.hCopy = h[0]; sn.hBlind = h[1]; sn.hMotion = h[2]; }
+        sn.steps = st[0]; sn.size = sizeIdx;
+        snap = sn;
+        training = true;
+        trainer = new Thread(this::trainLoop, "trainer");
+        trainer.setPriority(Thread.NORM_PRIORITY - 1);
+        trainer.start();
+    }
+
+    private void stopBrains(boolean save) {
+        training = false;
+        if (trainer != null) { try { trainer.join(15000); } catch (InterruptedException ignored) { } }
+        if (save && motion != null) { saveBrain(motion, "motion"); saveBrain(blind, "blind"); saveHistory(); }
+        if (motion != null) { motion.shutdown(); blind.shutdown(); }
+        motion = blind = null;
+    }
+
+    private void switchSize(int si) {
+        if (si == sizeIdx) return;
+        stopBrains(true);
+        sizeIdx = si;
+        getPreferences(MODE_PRIVATE).edit().putInt("size", si).apply();
+        markSize();
+        startBrains();
+    }
+
+    private void resetBrain() {
+        stopBrains(false);
+        brainFile("motion").delete(); brainFile("blind").delete(); brainFile("history").delete();
+        startBrains();
+    }
+
+    private void loadBrain(Brain b, String kind, long[] stepsOut) {
+        File f = brainFile(kind);
+        if (!f.exists()) return;
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+            if (b.load(in) && stepsOut != null) stepsOut[0] = b.t;
+        } catch (Exception ignored) { }
+    }
+
+    private void saveBrain(Brain b, String kind) {
+        try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile(kind))))) { b.save(o); }
+        catch (Exception ignored) { }
+    }
+
+    private void saveHistory() {
+        Snap s = snap;
+        try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile("history"))))) {
+            o.writeInt(s.hCopy.length);
+            for (float[] arr : new float[][]{s.hCopy, s.hBlind, s.hMotion}) for (float x : arr) o.writeFloat(x);
+        } catch (Exception ignored) { }
+    }
+
+    private float[][] loadHistory() {
+        File f = brainFile("history");
+        if (!f.exists()) return null;
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+            int n = in.readInt(); float[][] h = new float[3][n];
+            for (int a = 0; a < 3; a++) for (int k = 0; k < n; k++) h[a][k] = in.readFloat();
+            return h;
+        } catch (Exception e) { return null; }
+    }
+
+    private void setMsg(String m) { Snap s = snap; s.msg = m; dash.postInvalidate(); }
+
+    /** The learning loop: sample moments from the last minute, learn, and refresh the visuals. */
+    private void trainLoop() {
+        final int B = 12;
+        Brain mo = motion, bl = blind;
+        Snap prev = snap;
+        double eC = prev.eCopy, eB = prev.eBlind, eM = prev.eMotion;
+        long steps = prev.steps, t0 = SystemClock.elapsedRealtime(), s0 = steps, lastViz = 0, lastHist = 0;
+        float[] hC = prev.hCopy, hB = prev.hBlind, hM = prev.hMotion;
+        String msg = prev.msg;
+        while (training) {
+            long nowMs = SystemClock.elapsedRealtime();
+            // ---- gather a batch of (view, movement, view 0.2 s later)
+            float[][] xs = new float[B][], as = new float[B][], ys = new float[B][], zs = new float[B][];
+            int got = 0; long avail;
+            synchronized (frameLock) { avail = fN; }
+            if (!paused && avail > K + 30) {
+                for (int tries = 0; tries < B * 4 && got < B; tries++) {
+                    long lo = Math.max(0, avail - MAXF + 2), hi = avail - 1 - K;
+                    if (hi <= lo) break;
+                    long i = lo + (long) (rnd.nextDouble() * (hi - lo));
+                    float[] x, y; long ti, tj;
+                    synchronized (frameLock) {
+                        x = frames[(int) (i % MAXF)]; y = frames[(int) ((i + K) % MAXF)];
+                        ti = frameT[(int) (i % MAXF)]; tj = frameT[(int) ((i + K) % MAXF)];
+                    }
+                    if (x == null || y == null || x.length != mo.S * mo.S || tj - ti > 400_000_000L || tj <= ti) continue;
+                    float[] a = action(ti, tj);
+                    if (a == null) continue;
+                    xs[got] = x; ys[got] = y; as[got] = a; zs[got] = new float[Brain.A]; got++;
+                }
+            }
+            if (got == B) {
+                float lm, lb;
+                try { lm = mo.train(xs, as, ys); lb = bl.train(xs, zs, ys); }
+                catch (RuntimeException e) { return; }   // brain was shut down (size switch / leaving the screen)
+                double lc = 0;
+                for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k]; lc += e * e; }
+                lc /= B * xs[0].length;
+                double al = steps - s0 < 30 && eC == 0 ? 0.3 : 0.02;
+                if (eC == 0) { eC = lc; eB = lb; eM = lm; }
+                eC += al * (lc - eC); eB += al * (lb - eB); eM += al * (lm - eM);
+                steps++;
+                msg = null;
+                if (steps % 10 == 0 || nowMs - lastHist > 2000) {
+                    lastHist = nowMs;
+                    hC = append(hC, (float) eC); hB = append(hB, (float) eB); hM = append(hM, (float) eM);
+                }
+            } else {
+                if (paused) msg = "Learning paused. Its memory of the last minute is kept.";
+                else if (avail <= K + 30) msg = "Gathering the first views… move the phone around.";
+                try { Thread.sleep(30); } catch (InterruptedException e) { return; }
+            }
+            // ---- visuals: what it imagined for the newest view, from the view 0.2 s before
+            if (nowMs - lastViz > 120) {
+                lastViz = nowMs;
+                Snap sn = new Snap();
+                long n; float[] cur = null, old = null, act0 = null;
+                synchronized (frameLock) {
+                    n = fN;
+                    for (long j = n - 1; j >= Math.max(K, n - 15) && cur == null; j--) {
+                        float[] c = frames[(int) (j % MAXF)], o = frames[(int) ((j - K) % MAXF)];
+                        if (c == null || o == null) continue;
+                        long a = frameT[(int) (j % MAXF)], bb = frameT[(int) ((j - K) % MAXF)];
+                        float[] act = action(bb, a);
+                        if (act != null && c.length == mo.S * mo.S) { cur = c; old = o; act0 = act; }
+                    }
+                }
+                if (cur != null) {
+                    try { sn.imagined = mo.predict(old, act0); } catch (RuntimeException e) { return; }
+                    sn.now = cur;
+                    sn.surprise = new float[cur.length];
+                    for (int k = 0; k < cur.length; k++) sn.surprise[k] = Math.abs(sn.imagined[k] - cur[k]);
+                }
+                sn.filters = mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.size = sizeIdx;
+                sn.steps = steps; sn.frames = Math.min(n, MAXF);
+                double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
+                sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
+                sn.eCopy = eC; sn.eBlind = eB; sn.eMotion = eM; sn.msg = msg;
+                snap = sn;
+                dash.postInvalidate();
+            }
+        }
+    }
+
+    private static float[] append(float[] a, float v) {
+        if (a.length >= 600) { float[] b = new float[300]; for (int k = 0; k < 300; k++) b[k] = a[2 * k + 1]; a = b; }   // keep it light: thin out old points
+        float[] b = Arrays.copyOf(a, a.length + 1); b[a.length] = v; return b;
+    }
+
+    // ================================================================== dashboard
+    final class Dash extends View {
+        final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG), px = new Paint();
+        final float d = getResources().getDisplayMetrics().density;
+        Dash(Context c) { super(c); px.setFilterBitmap(false); }
+
+        Bitmap img(float[] v, int s, boolean heat) {
+            int[] c = new int[s * s];
+            for (int k = 0; k < s * s; k++) {
+                float x = Math.max(0, Math.min(1, v[k]));
+                if (heat) { x = Math.min(1, x * 3); c[k] = Color.rgb((int) (255 * Math.min(1, x * 2)), (int) (255 * Math.max(0, x * 2 - 1)), (int) (90 * (1 - x))); }
+                else { int g = (int) (x * 255); c[k] = Color.rgb(g, g, g); }
+            }
+            return Bitmap.createBitmap(c, s, s, Bitmap.Config.ARGB_8888);
+        }
+
+        void label(Canvas cv, String s, float x, float y, int col, float size, boolean bold) {
+            p.setColor(col); p.setTextSize(size * d); p.setFakeBoldText(bold); p.setStyle(Paint.Style.FILL); cv.drawText(s, x, y, p);
+        }
+
+        @Override protected void onDraw(Canvas cv) {
+            Snap s = snap;
+            float W = getWidth(), H = getHeight(), m = 12 * d;
+            cv.drawColor(0xFF0B110E);
+            // --- row of three views
+            float gap = 8 * d, tw = (W - 2 * m - 2 * gap) / 3f, y0 = 22 * d;
+            String[] names = {"Sees now", "Imagined 0.2 s ago", "Surprise"};
+            for (int i = 0; i < 3; i++) {
+                float x = m + i * (tw + gap);
+                label(cv, names[i], x, y0 - 6 * d, 0xFFB9CDC0, 12, false);
+                RectF r = new RectF(x, y0, x + tw, y0 + tw);
+                p.setColor(0xFF000000); cv.drawRect(r, p);
+                float[] v = i == 0 ? s.now : i == 1 ? s.imagined : s.surprise;
+                if (v != null && s.S > 0 && v.length == s.S * s.S) cv.drawBitmap(img(v, s.S, i == 2), null, r, px);
+            }
+            float y = y0 + tw + 20 * d;
+            // --- learning curves
+            float ch = Math.max(90 * d, H - y - 150 * d);
+            label(cv, "Prediction error (lower is better)", m, y, 0xFFEAF4EE, 13, true);
+            y += 8 * d;
+            RectF cr = new RectF(m, y, W - m, y + ch);
+            p.setColor(0xFF121B17); cv.drawRect(cr, p);
+            float[][] hs = {s.hCopy, s.hBlind, s.hMotion};
+            int[] cols = {0xFFFFC34D, 0xFF9FB1A6, 0xFF3BE37F};
+            float mx = 1e-6f, mn = 1e9f;
+            for (float[] h : hs) for (float v : h) { mx = Math.max(mx, v); mn = Math.min(mn, v); }
+            if (mn > mx) mn = 0;
+            float lmx = (float) Math.log10(mx * 1.2), lmn = (float) Math.log10(Math.max(1e-5f, mn * 0.8));
+            if (lmx - lmn < 0.3f) lmn = lmx - 0.3f;
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(2.5f * d);
+            for (int a = 0; a < 3; a++) {
+                float[] h = hs[a]; if (h.length < 2) continue;
+                Path path = new Path();
+                for (int k = 0; k < h.length; k++) {
+                    float px1 = cr.left + k * cr.width() / (h.length - 1);
+                    float py1 = cr.bottom - (float) ((Math.log10(Math.max(1e-6, h[k])) - lmn) / (lmx - lmn)) * cr.height();
+                    if (k == 0) path.moveTo(px1, py1); else path.lineTo(px1, py1);
+                }
+                p.setColor(cols[a]); cv.drawPath(path, p);
+            }
+            p.setStyle(Paint.Style.FILL);
+            if (s.msg != null) label(cv, s.msg.length() > 60 ? s.msg.substring(0, 58) + "…" : s.msg, cr.left + 8 * d, cr.top + 20 * d, 0xFFCFE3D6, 12, false);
+            y = cr.bottom + 18 * d;
+            String[] ln = {String.format(Locale.US, "copy last view %.4f", s.eCopy), String.format(Locale.US, "blind %.4f", s.eBlind), String.format(Locale.US, "knows its motion %.4f", s.eMotion)};
+            float lx = m;
+            for (int a = 0; a < 3; a++) { p.setColor(cols[a]); cv.drawRect(lx, y - 9 * d, lx + 10 * d, y + 1 * d, p); label(cv, ln[a], lx + 14 * d, y, 0xFFB9CDC0, 11, false); lx += (W - 2 * m) / 3f; }
+            y += 22 * d;
+            // --- headline + stats
+            String head = s.eBlind > 0 && s.steps > 50
+                    ? String.format(Locale.US, "Knowing its own movement cuts its error by %.0f%%", 100 * (1 - s.eMotion / s.eBlind))
+                    : "Learning to predict the next view…";
+            label(cv, head, m, y, 0xFFFFFFFF, 14, true);
+            y += 20 * d;
+            label(cv, String.format(Locale.US, "%s brain · %,d learning steps · %.1f steps/s · remembers %d views", Brain.SIZE_NAMES[s.size], s.steps, s.sps, s.frames), m, y, 0xFF9FB1A6, 11, false);
+            y += 14 * d;
+            // --- first-layer filters
+            if (s.filters != null && y + 40 * d < H) {
+                label(cv, "Its first visual filters (edge and contrast detectors)", m, y + 4 * d, 0xFF9FB1A6, 11, false);
+                y += 10 * d;
+                int nf = s.C1; float fs = Math.min(36 * d, (W - 2 * m) / nf - 4 * d);
+                for (int f = 0; f < nf; f++) {
+                    float mxa = 1e-6f; for (int k = 0; k < 9; k++) mxa = Math.max(mxa, Math.abs(s.filters[f * 9 + k]));
+                    for (int k = 0; k < 9; k++) {
+                        float v = s.filters[f * 9 + k] / mxa;
+                        p.setColor(v > 0 ? Color.rgb((int) (59 + 196 * v), (int) (227 * v + 20), (int) (127 * v + 20)) : Color.rgb((int) (-255 * v), (int) (-79 * v), (int) (-163 * v)));
+                        float fx = m + f * (fs + 4 * d) + (k % 3) * fs / 3, fy = y + (k / 3) * fs / 3;
+                        cv.drawRect(fx, fy, fx + fs / 3 + 0.5f, fy + fs / 3 + 0.5f, p);
+                    }
+                }
+            }
+        }
+    }
+}
