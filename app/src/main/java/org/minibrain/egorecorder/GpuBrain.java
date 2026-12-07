@@ -2,19 +2,23 @@ package org.minibrain.egorecorder;
 
 /**
  * Trains a {@link Brain} (the predictor) on the GPU. The whole learning step — forward pass for the batch,
- * backward pass, Adam — runs as compute shaders on data that stays on the GPU; only the updated parameters
- * (for the on-screen views) and the loss come back each step. Mirrors Brain.Pass exactly.
+ * backward pass, Adam — runs as compute shaders on data that stays on the GPU. Nothing is read back during
+ * normal training except the loss every few steps, so the GPU can run ahead of the CPU; the parameters are
+ * fetched only when needed (saving, filter display). The live "imagined" view is also computed on the GPU.
+ * Mirrors Brain.Pass exactly.
  */
 final class GpuBrain {
+    static final int LOSS_EVERY = 8;
     final Brain br; final GpuApi gl; final int B;
-    final int pConvF, pConvBD, pConvBW, pRelu, pReluB, pAdd, pZero, pUp, pUpB, pFilm, pFilmDe, pFilmP, pLossG, pLossS, pAdam;
-    final int bP, bG, bM, bV, bX, bY, bA, bOut, bDOut, bLoss, bF, bB1, bDB1, bDF;
+    final int pConvF, pConvBD, pPart, pReduce, pRelu, pReluB, pAdd, pZero, pUp, pUpB, pFilm, pFilmDe, pFilmP, pLossG, pLossS, pAdam;
+    final int bP, bG, bM, bV, bX, bY, bA, bOut, bDOut, bLoss, bF, bB1, bDB1, bDF, bQ;
     final int[] bEnc, bDec, bUps, bDEnc, bDDec, bDU;
-    final float[] lossTmp;
+    final float[] lossTmp; float lastLoss = 0; int sinceLoss = LOSS_EVERY;
 
     GpuBrain(Brain br, GpuApi gl, int batch) {
         this.br = br; this.gl = gl; this.B = batch;
-        pConvF = gl.program(GpuShaders.CONV_FWD); pConvBD = gl.program(GpuShaders.CONV_BWD_DATA); pConvBW = gl.program(GpuShaders.CONV_BWD_W);
+        pConvF = gl.program(GpuShaders.CONV_FWD4); pConvBD = gl.program(GpuShaders.CONV_BWD_DATA4);
+        pPart = gl.program(GpuShaders.CONV_BWD_W_PART); pReduce = gl.program(GpuShaders.CONV_BWD_W_REDUCE);
         pRelu = gl.program(GpuShaders.RELU); pReluB = gl.program(GpuShaders.RELU_BACK); pAdd = gl.program(GpuShaders.ADD); pZero = gl.program(GpuShaders.ZERO);
         pUp = gl.program(GpuShaders.UP); pUpB = gl.program(GpuShaders.UP_BACK); pFilm = gl.program(GpuShaders.FILM_FWD);
         pFilmDe = gl.program(GpuShaders.FILM_BWD_DE); pFilmP = gl.program(GpuShaders.FILM_BWD_P);
@@ -32,84 +36,117 @@ final class GpuBrain {
         }
         int hc = br.hs(L), szc = B * C2 * hc * hc;
         bF = gl.buffer(szc); bB1 = gl.buffer(szc); bDB1 = gl.buffer(szc); bDF = gl.buffer(szc);
+        // scratch for the two-stage weight-gradient reduction
+        int q = 1;
+        for (Brain.Conv c : br.convs()) { int H = inputSide(c); int Ho = H / c.st; q = Math.max(q, c.co * c.ci * chunks(c, B * Ho * Ho) * 10); }
+        bQ = gl.buffer(q);
         lossTmp = new float[B];
     }
 
+    /** side of the image a conv layer reads */
+    private int inputSide(Brain.Conv c) {
+        if (c == br.cin || c == br.cout) return br.S;
+        for (int k = 1; k <= br.L; k++) { if (c == br.down[k] || c == br.up[k]) return br.hs(k - 1); }
+        return br.hs(br.L);
+    }
+    /** split the positions so the weight-gradient pass keeps ~512 workgroups busy */
+    private static int chunks(Brain.Conv c, int N) {
+        int want = (512 + c.co * c.ci - 1) / (c.co * c.ci);
+        return Math.max(1, Math.min(want, (N + 255) / 256));
+    }
     static int groups(int n) { return (n + 63) / 64; }
 
-    private void conv(Brain.Conv c, int in, int H, int out) {
-        int Ho = H / c.st, n = B * c.co * Ho * Ho;
-        gl.run(pConvF, new int[]{bP, in, out}, new int[]{B, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, null, groups(n));
+    private void conv(Brain.Conv c, int in, int H, int out, int Bc) {
+        int Ho = H / c.st, n = Bc * ((c.co + 3) / 4) * Ho * Ho;
+        gl.run(pConvF, new int[]{bP, in, out}, new int[]{Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, null, groups(n));
     }
-    /** weight grads into G; data grads into din (skipped if din < 0) */
+    /** weight grads into G (two stages); data grads into din (skipped if din < 0) */
     private void convBack(Brain.Conv c, int in, int H, int dout, int din) {
-        int Ho = H / c.st;
-        gl.run(pConvBW, new int[]{dout, in, bG}, new int[]{B, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, null, c.co * c.ci);
-        if (din >= 0) gl.run(pConvBD, new int[]{bP, dout, din}, new int[]{B, c.ci, c.co, c.st, H, c.off, Ho, 0}, null, groups(B * c.ci * H * H));
+        int Ho = H / c.st, N = B * Ho * Ho, ch = chunks(c, N), per = (N + ch - 1) / ch;
+        gl.run(pPart, new int[]{dout, in, bQ}, new int[]{B, c.ci, c.co, c.st, H, ch, per, Ho}, null, c.co * c.ci * ch);
+        gl.run(pReduce, new int[]{bQ, bG}, new int[]{c.co, c.ci, ch, c.off, c.bOff, 0, 0, 0}, null, groups(c.co * c.ci * 10));
+        if (din >= 0) gl.run(pConvBD, new int[]{bP, dout, din}, new int[]{B, c.ci, c.co, c.st, H, c.off, Ho, 0}, null, groups(B * ((c.ci + 3) / 4) * H * H));
     }
     private void relu(int a, int n) { gl.run(pRelu, new int[]{a}, new int[]{n, 0, 0, 0, 0, 0, 0, 0}, null, groups(n)); }
     private void reluBack(int d, int act, int n) { gl.run(pReluB, new int[]{d, act}, new int[]{n, 0, 0, 0, 0, 0, 0, 0}, null, groups(n)); }
     private void add(int a, int b, int n) { gl.run(pAdd, new int[]{a, b}, new int[]{n, 0, 0, 0, 0, 0, 0, 0}, null, groups(n)); }
-    private int size(int level) { int h = br.hs(level); return B * (level == 0 ? br.C1 : br.C2) * h * h; }
+    private int size(int level, int Bc) { int h = br.hs(level); return Bc * (level == 0 ? br.C1 : br.C2) * h * h; }
 
-    /** One learning step on the GPU. Same maths as Brain.train. Returns the mean squared error before the step. */
+    /** forward pass for the first Bc samples already in bX / bA; result in bOut */
+    private void forward(int Bc) {
+        final int S = br.S, L = br.L, C2 = br.C2;
+        conv(br.cin, bX, S, bEnc[0], Bc); relu(bEnc[0], size(0, Bc));
+        for (int k = 1; k <= L; k++) { conv(br.down[k], bEnc[k - 1], br.hs(k - 1), bEnc[k], Bc); relu(bEnc[k], size(k, Bc)); }
+        int hc = br.hs(L), nc = hc * hc, szc = Bc * C2 * nc;
+        gl.run(pFilm, new int[]{bP, bEnc[L], bF, bA}, new int[]{Bc, C2, nc, br.offG, br.offGb, br.offB, br.offBb, 0}, null, groups(szc));
+        conv(br.cb1, bF, hc, bB1, Bc); relu(bB1, szc);
+        conv(br.cb2, bB1, hc, bDec[L], Bc); relu(bDec[L], szc);
+        for (int k = L; k >= 1; k--) {
+            int h = br.hs(k);
+            gl.run(pUp, new int[]{bDec[k], bUps[k]}, new int[]{Bc * C2, h, 0, 0, 0, 0, 0, 0}, null, groups(Bc * C2 * 4 * h * h));
+            conv(br.up[k], bUps[k], br.hs(k - 1), bDec[k - 1], Bc);
+            add(bDec[k - 1], bEnc[k - 1], size(k - 1, Bc)); relu(bDec[k - 1], size(k - 1, Bc));
+        }
+        conv(br.cout, bDec[0], S, bOut, Bc); add(bOut, bX, Bc * S * S);
+    }
+
+    /** One learning step on the GPU (same maths as Brain.train). Returns the most recent measured loss (refreshed every few steps). */
     float train(float[][] xs, float[][] as, float[][] ys) {
         final int S = br.S, L = br.L, C2 = br.C2, n = S * S;
         float[] x = new float[B * n], y = new float[B * n], a = new float[B * Brain.A];
         for (int b = 0; b < B; b++) { System.arraycopy(xs[b], 0, x, b * n, n); System.arraycopy(ys[b], 0, y, b * n, n); System.arraycopy(as[b], 0, a, b * Brain.A, Brain.A); }
         gl.write(bX, x, x.length); gl.write(bY, y, y.length); gl.write(bA, a, a.length);
-        // ---------------- forward
-        conv(br.cin, bX, S, bEnc[0]); relu(bEnc[0], size(0));
-        for (int k = 1; k <= L; k++) { conv(br.down[k], bEnc[k - 1], br.hs(k - 1), bEnc[k]); relu(bEnc[k], size(k)); }
-        int hc = br.hs(L), nc = hc * hc, szc = B * C2 * nc;
-        int[] fu = {B, C2, nc, br.offG, br.offGb, br.offB, br.offBb, 0};
-        gl.run(pFilm, new int[]{bP, bEnc[L], bF, bA}, fu, null, groups(szc));
-        conv(br.cb1, bF, hc, bB1); relu(bB1, szc);
-        conv(br.cb2, bB1, hc, bDec[L]); relu(bDec[L], szc);
-        for (int k = L; k >= 1; k--) {
-            int h = br.hs(k);
-            gl.run(pUp, new int[]{bDec[k], bUps[k]}, new int[]{B * C2, h, 0, 0, 0, 0, 0, 0}, null, groups(B * C2 * 4 * h * h));
-            conv(br.up[k], bUps[k], br.hs(k - 1), bDec[k - 1]);
-            add(bDec[k - 1], bEnc[k - 1], size(k - 1)); relu(bDec[k - 1], size(k - 1));
-        }
-        conv(br.cout, bDec[0], S, bOut); add(bOut, bX, B * n);
-        gl.run(pLossS, new int[]{bOut, bY, bLoss}, new int[]{B, n, 0, 0, 0, 0, 0, 0}, null, B);
+        forward(B);
+        boolean measure = ++sinceLoss >= LOSS_EVERY;
+        if (measure) gl.run(pLossS, new int[]{bOut, bY, bLoss}, new int[]{B, n, 0, 0, 0, 0, 0, 0}, null, B);
         gl.run(pLossG, new int[]{bOut, bY, bDOut}, new int[]{B * n, n, 0, 0, 0, 0, 0, 0}, null, groups(B * n));
         // ---------------- backward
-        int np = br.P.length;
+        int np = br.P.length, hc = br.hs(L), szc = B * C2 * hc * hc;
         gl.run(pZero, new int[]{bG}, new int[]{np, 0, 0, 0, 0, 0, 0, 0}, null, groups(np));
         convBack(br.cout, bDec[0], S, bDOut, bDDec[0]);
-        reluBack(bDDec[0], bDec[0], size(0));
-        gl.copy(bDDec[0], bDEnc[0], size(0));                                   // skip into enc0
+        reluBack(bDDec[0], bDec[0], size(0, B));
+        gl.copy(bDDec[0], bDEnc[0], size(0, B));
         for (int k = 1; k <= L; k++) {
             convBack(br.up[k], bUps[k], br.hs(k - 1), bDDec[k - 1], bDU[k]);
             int h = br.hs(k);
             gl.run(pUpB, new int[]{bDU[k], bDDec[k]}, new int[]{B * C2, h, 0, 0, 0, 0, 0, 0}, null, groups(B * C2 * h * h));
-            reluBack(bDDec[k], bDec[k], size(k));
-            if (k < L) gl.copy(bDDec[k], bDEnc[k], size(k));                    // skip into enc_k
+            reluBack(bDDec[k], bDec[k], size(k, B));
+            if (k < L) gl.copy(bDDec[k], bDEnc[k], size(k, B));
         }
         convBack(br.cb2, bB1, hc, bDDec[L], bDB1); reluBack(bDB1, bB1, szc);
         convBack(br.cb1, bF, hc, bDB1, bDF);
+        int[] fu = {B, C2, hc * hc, br.offG, br.offGb, br.offB, br.offBb, 0};
         gl.run(pFilmDe, new int[]{bP, bDF, bDEnc[L], bA}, fu, null, groups(szc));
         gl.run(pFilmP, new int[]{bEnc[L], bDF, bA, bG}, fu, null, C2);
         for (int k = L; k >= 1; k--) {
-            reluBack(bDEnc[k], bEnc[k], size(k));
-            convBack(br.down[k], bEnc[k - 1], br.hs(k - 1), bDEnc[k], bDU[k]);   // bDU[k] is free here and large enough
-            add(bDEnc[k - 1], bDU[k], size(k - 1));
+            reluBack(bDEnc[k], bEnc[k], size(k, B));
+            convBack(br.down[k], bEnc[k - 1], br.hs(k - 1), bDEnc[k], bDU[k]);
+            add(bDEnc[k - 1], bDU[k], size(k - 1, B));
         }
-        reluBack(bDEnc[0], bEnc[0], size(0));
+        reluBack(bDEnc[0], bEnc[0], size(0, B));
         convBack(br.cin, bX, S, bDEnc[0], -1);
         // ---------------- Adam
         br.t++;
         float c1b = 1 - (float) Math.pow(0.9, br.t), c2b = 1 - (float) Math.pow(0.999, br.t);
         gl.run(pAdam, new int[]{bP, bG, bM, bV}, new int[]{np, 0, 0, 0, 0, 0, 0, 0}, new float[]{br.lr, c1b, c2b, 1f / B}, groups(np));
-        gl.read(bP, br.P, np);                // keep the CPU copy current (for the live views and saving)
-        gl.read(bLoss, lossTmp, B);
-        float s = 0; for (float v : lossTmp) s += v; return s / B;
+        if (measure) { sinceLoss = 0; gl.read(bLoss, lossTmp, B); float s = 0; for (float v : lossTmp) s += v; lastLoss = s / B; }
+        return lastLoss;
     }
 
-    /** gradient of the summed batch loss (for verification), without updating anything */
+    /** the brain's prediction for one view + movement, computed on the GPU with the current parameters */
+    float[] predict(float[] x, float[] a) {
+        int n = br.S * br.S;
+        gl.write(bX, x, n); gl.write(bA, a, Brain.A);
+        forward(1);
+        float[] out = new float[n]; gl.read(bOut, out, n); return out;
+    }
+
+    /** first-layer filters (the first C1·9 parameters), read from the GPU */
+    float[] firstFilters() { float[] f = new float[br.C1 * 9]; gl.read(bP, f, f.length); return f; }
+
+    /** gradient of the summed batch loss (for verification), without changing the brain */
     float[] gradients(float[][] xs, float[][] as, float[][] ys) {
+        syncAll();
         float[] P0 = br.P.clone(), m0 = br.m.clone(), v0 = br.v.clone(); int t0 = br.t; float lr0 = br.lr;
         br.lr = 0; train(xs, as, ys);
         float[] g = new float[br.P.length]; gl.read(bG, g, g.length);
@@ -118,6 +155,7 @@ final class GpuBrain {
         return g;
     }
 
-    /** copy Adam moments back to the CPU brain (before saving) */
+    /** bring parameters (and Adam moments) back to the CPU brain — before saving */
     void syncAll() { int n = br.P.length; gl.read(bP, br.P, n); gl.read(bM, br.m, n); gl.read(bV, br.v, n); }
+    void syncParams() { gl.read(bP, br.P, br.P.length); }
 }

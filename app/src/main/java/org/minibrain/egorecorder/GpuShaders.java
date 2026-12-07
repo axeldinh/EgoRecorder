@@ -7,6 +7,8 @@ package org.minibrain.egorecorder;
  */
 final class GpuShaders {
     static final String HEAD = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform int u[8];\nuniform float f[4];\n";
+    static final String GID = "int(gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u+gl_GlobalInvocationID.x)";
+    static final String WID = "int(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x)";
 
     /** out[b,o,y,x] = bias + Σ_i Σ_k W·in   u: B ci co st H off bOff Ho ; 0 P, 1 in, 2 out */
     static final String CONV_FWD = HEAD + "layout(local_size_x=64) in;\n" +
@@ -55,6 +57,68 @@ final class GpuShaders {
         " barrier();\n" +
         " for(int w=32;w>0;w>>=1){ if(t<w) for(int k=0;k<10;k++) acc[t*10+k]+=acc[(t+w)*10+k]; barrier(); }\n" +
         " if(t==0){ for(int k=0;k<9;k++) G[off+(o*ci+i)*9+k]+=acc[k]; if(i==0) G[bOff+o]+=acc[9]; } }\n";
+
+    /** 4 output channels per thread (each input value loaded once, used 4×). id over B·ceil(co/4)·Ho·Ho.
+     *  u: B ci co st H off bOff Ho ; 0 P, 1 in, 2 out */
+    static final String CONV_FWD4 = HEAD + "layout(local_size_x=64) in;\n" +
+        "layout(std430,binding=0) readonly buffer BP{float P[];};\n" +
+        "layout(std430,binding=1) readonly buffer BI{float X[];};\n" +
+        "layout(std430,binding=2) writeonly buffer BO{float Y[];};\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],bOff=u[6],Ho=u[7]; int cq=(co+3)/4;\n" +
+        " int id=" + GID + "; if(id>=B*cq*Ho*Ho) return;\n" +
+        " int x=id%Ho, y=(id/Ho)%Ho, q=(id/(Ho*Ho))%cq, b=id/(Ho*Ho*cq); int o0=q*4;\n" +
+        " int n=min(4,co-o0); vec4 s=vec4(0.0);\n" +
+        " for(int j=0;j<4;j++) if(j<n) s[j]=P[bOff+o0+j];\n" +
+        " for(int i=0;i<ci;i++){ int ib=(b*ci+i)*H*H;\n" +
+        "  for(int ky=0;ky<3;ky++){ int iy=y*st+ky-1; if(iy<0||iy>=H) continue;\n" +
+        "   for(int kx=0;kx<3;kx++){ int ix=x*st+kx-1; if(ix<0||ix>=H) continue; float v=X[ib+iy*H+ix]; int t=i*9+ky*3+kx;\n" +
+        "    for(int j=0;j<4;j++) if(j<n) s[j]+=P[off+(o0+j)*ci*9+t]*v; } } }\n" +
+        " for(int j=0;j<4;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=s[j]; }\n";
+
+    /** 4 input channels per thread (each output gradient loaded once, used 4×). id over B·ceil(ci/4)·H·H.
+     *  u: B ci co st H off Ho ; 0 P, 1 dout, 2 din */
+    static final String CONV_BWD_DATA4 = HEAD + "layout(local_size_x=64) in;\n" +
+        "layout(std430,binding=0) readonly buffer BP{float P[];};\n" +
+        "layout(std430,binding=1) readonly buffer BD{float D[];};\n" +
+        "layout(std430,binding=2) writeonly buffer BO{float O[];};\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],Ho=u[6]; int cq=(ci+3)/4;\n" +
+        " int id=" + GID + "; if(id>=B*cq*H*H) return;\n" +
+        " int x=id%H, y=(id/H)%H, q=(id/(H*H))%cq, b=id/(H*H*cq); int i0=q*4; int n=min(4,ci-i0); vec4 s=vec4(0.0);\n" +
+        " for(int ky=0;ky<3;ky++){ int ty=y+1-ky; if(ty<0) continue; if(st==2){ if((ty&1)!=0) continue; ty>>=1; } if(ty>=Ho) continue;\n" +
+        "  for(int kx=0;kx<3;kx++){ int tx=x+1-kx; if(tx<0) continue; if(st==2){ if((tx&1)!=0) continue; tx>>=1; } if(tx>=Ho) continue;\n" +
+        "   int t=ky*3+kx;\n" +
+        "   for(int o=0;o<co;o++){ float d=D[((b*co+o)*Ho+ty)*Ho+tx]; int wb=off+o*ci*9+t;\n" +
+        "    for(int j=0;j<4;j++) if(j<n) s[j]+=P[wb+(i0+j)*9]*d; } } }\n" +
+        " for(int j=0;j<4;j++) if(j<n) O[((b*ci+i0+j)*H+y)*H+x]=s[j]; }\n";
+
+    /** Weight grads, stage 1: one workgroup per (o, i, chunk of positions) writes 10 partial sums (9 taps + bias).
+     *  u: B ci co st H chunks per Ho ; 0 dout, 1 in, 2 partial */
+    static final String CONV_BWD_W_PART = HEAD + "layout(local_size_x=64) in;\n" +
+        "layout(std430,binding=0) readonly buffer BD{float D[];};\n" +
+        "layout(std430,binding=1) readonly buffer BI{float X[];};\n" +
+        "layout(std430,binding=2) writeonly buffer BQ{float Q[];};\n" +
+        "shared float acc[64*10];\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],chunks=u[5],per=u[6],Ho=u[7];\n" +
+        " int grp=" + WID + "; if(grp>=co*ci*chunks) return; int ch=grp%chunks, oi=grp/chunks, o=oi/ci, i=oi%ci, t=int(gl_LocalInvocationID.x);\n" +
+        " float s[10]; for(int k=0;k<10;k++) s[k]=0.0;\n" +
+        " int N=B*Ho*Ho, p0=ch*per, p1=min(N,p0+per);\n" +
+        " for(int p=p0+t;p<p1;p+=64){ int x=p%Ho, y=(p/Ho)%Ho, b=p/(Ho*Ho); float d=D[((b*co+o)*Ho+y)*Ho+x]; s[9]+=d;\n" +
+        "  int ib=(b*ci+i)*H*H;\n" +
+        "  for(int ky=0;ky<3;ky++){ int iy=y*st+ky-1; if(iy<0||iy>=H) continue;\n" +
+        "   for(int kx=0;kx<3;kx++){ int ix=x*st+kx-1; if(ix<0||ix>=H) continue; s[ky*3+kx]+=d*X[ib+iy*H+ix]; } } }\n" +
+        " for(int k=0;k<10;k++) acc[t*10+k]=s[k];\n" +
+        " barrier();\n" +
+        " for(int w=32;w>0;w>>=1){ if(t<w) for(int k=0;k<10;k++) acc[t*10+k]+=acc[(t+w)*10+k]; barrier(); }\n" +
+        " if(t==0) for(int k=0;k<10;k++) Q[grp*10+k]=acc[k]; }\n";
+
+    /** Weight grads, stage 2: add the partial sums of all chunks into G.   u: co ci chunks off bOff ; 0 partial, 1 G */
+    static final String CONV_BWD_W_REDUCE = HEAD + "layout(local_size_x=64) in;\n" +
+        "layout(std430,binding=0) readonly buffer BQ{float Q[];};\n" +
+        "layout(std430,binding=1) buffer BG{float G[];};\n" +
+        "void main(){ int co=u[0],ci=u[1],chunks=u[2],off=u[3],bOff=u[4]; int id=" + GID + "; if(id>=co*ci*10) return;\n" +
+        " int k=id%10, oi=id/10, o=oi/ci, i=oi%ci; if(k==9 && i!=0) return;\n" +
+        " float s=0.0; for(int c=0;c<chunks;c++) s+=Q[(oi*chunks+c)*10+k];\n" +
+        " if(k==9) G[bOff+o]+=s; else G[off+oi*9+k]+=s; }\n";
 
     /** u: n ; 0 a */
     static final String RELU = HEAD + "layout(local_size_x=64) in;\nlayout(std430,binding=0) buffer BA{float A[];};\n" +

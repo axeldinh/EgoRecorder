@@ -565,13 +565,13 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 }
                 if (curB != null) {
                     float[] cur = toF(curB), old = toF(oldB);
-                    try { sn.imagined = mo.predict(old, act0); } catch (RuntimeException e) { return; }
+                    try { sn.imagined = gm != null ? gm.predict(old, act0) : mo.predict(old, act0); } catch (RuntimeException e) { return; }
                     sn.now = cur;
                     sn.surprise = new float[cur.length];
                     for (int k = 0; k < cur.length; k++) sn.surprise[k] = Math.abs(sn.imagined[k] - cur[k]);
                     if (steps > 300) sn.moving = Seg.surpriseMask(sn.surprise, mo.S, 3f);
                 }
-                sn.filters = mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine;
+                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine;
                 sn.steps = steps; sn.frames = Math.min(n, MAXF);
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
