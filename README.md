@@ -6,7 +6,9 @@ Two screens:
 - Three views: what it sees now, what it imagined 0.2 s earlier for this moment, and a surprise map (where it was wrong).
 - Learning curves for three predictors trained on the same moments: copying the last view (no learning), a blind brain (no movement data) and a brain that knows its movement. The gap between the last two is what self-motion knowledge buys.
 - Its first-layer visual filters, live.
-- Model sizes: Small (32×32 input, 8/16 channels, ~12k parameters), Medium (32×32, 16/32, ~47k), Large (48×48, 24/48, ~105k). Each size keeps its own saved brain; "New brain" starts over.
+- Two independent settings: **Detail** 32 / 64 / 128 px (the network gets one extra level per doubling, so its core is always 8×8 and can follow turns at any detail) and **Brain size** Small / Medium / Large (channel width). Each combination keeps its own saved brain; "New brain" starts over.
+- "Blind brain" switch: turn off the comparison brain to learn twice as fast.
+- Pink outlines on the live view: regions it could not predict (things moving on their own). Unsupervised, from prediction error.
 - It remembers the last ~60 s of views and trains on random moments from them.
 
 **2. Recorder.** Records datasets for training bigger models off the phone:

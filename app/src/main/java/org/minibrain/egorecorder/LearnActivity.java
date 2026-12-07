@@ -67,8 +67,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
     // ---- UI
     private TextureView preview;
     private Dash dash;
-    private Button[] sizeBtns = new Button[3];
-    private Button pauseBtn;
+    private Button[] resBtns = new Button[3], widthBtns = new Button[3];
+    private Button pauseBtn, blindBtn;
 
     // ---- camera
     private CameraManager camMgr;
@@ -89,13 +89,14 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     // ---- frames (ring buffer, guarded by frameLock)
     private final Object frameLock = new Object();
-    private float[][] frames = new float[MAXF][];
+    private byte[][] frames = new byte[MAXF][];
     private final long[] frameT = new long[MAXF];
     private long fN = 0;
     private volatile int S = 32;
 
     // ---- brains & training
-    private volatile int sizeIdx = 1;
+    private volatile int resIdx = 0, widthIdx = 1;
+    private volatile boolean blindOn = true;
     private Brain motion, blind;
     private Thread trainer;
     private volatile boolean training = false, paused = false;
@@ -103,8 +104,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     // shared with the dashboard (written by the trainer thread)
     static final class Snap {
-        float[] now, imagined, surprise, filters; int S, C1;
-        long steps; double sps; long frames; int size;
+        float[] now, imagined, surprise, filters; int[] moving; int S, C1;
+        long steps; double sps; long frames; int res, width; boolean blindOn = true;
         float[] hCopy = new float[0], hBlind = new float[0], hMotion = new float[0];
         double eCopy, eBlind, eMotion; String msg = "Point the camera around and move. Learning starts after a few seconds.";
     }
@@ -119,18 +120,28 @@ public class LearnActivity extends Activity implements SensorEventListener {
         root.setBackgroundColor(0xFF0B110E);
 
         LinearLayout top = new LinearLayout(this);
-        top.setPadding(16, 16, 16, 8);
+        top.setPadding(16, 12, 16, 4);
         for (int i = 0; i < 3; i++) {
-            final int si = i;
-            Button bt = pill(Brain.SIZE_NAMES[i]);
-            bt.setOnClickListener(v -> switchSize(si));
-            sizeBtns[i] = bt;
-            top.addView(bt, new LinearLayout.LayoutParams(0, 120, 1));
+            final int ri = i;
+            Button bt = pill(Brain.RES_NAMES[i]);
+            bt.setOnClickListener(v -> switchConfig(ri, widthIdx));
+            resBtns[i] = bt;
+            top.addView(bt, new LinearLayout.LayoutParams(0, 110, 1));
         }
         Button rec = pill("Recorder");
         rec.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class)));
-        top.addView(rec, new LinearLayout.LayoutParams(0, 120, 1.2f));
+        top.addView(rec, new LinearLayout.LayoutParams(0, 110, 1.1f));
         root.addView(top, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout top2 = new LinearLayout(this);
+        top2.setPadding(16, 4, 16, 8);
+        for (int i = 0; i < 3; i++) {
+            final int wi = i;
+            Button bt = pill(Brain.WIDTH_NAMES[i] + " brain");
+            bt.setOnClickListener(v -> switchConfig(resIdx, wi));
+            widthBtns[i] = bt;
+            top2.addView(bt, new LinearLayout.LayoutParams(0, 110, 1));
+        }
+        root.addView(top2, new LinearLayout.LayoutParams(-1, -2));
 
         FrameLayout pv = new FrameLayout(this);
         preview = new TextureView(this);
@@ -147,14 +158,21 @@ public class LearnActivity extends Activity implements SensorEventListener {
         pauseBtn.setOnClickListener(v -> { paused = !paused; pauseBtn.setText(paused ? "Resume learning" : "Pause learning"); });
         Button reset = pill("New brain");
         reset.setOnClickListener(v -> resetBrain());
+        blindBtn = pill("Blind brain: on");
+        blindBtn.setOnClickListener(v -> { blindOn = !blindOn; blindBtn.setText(blindOn ? "Blind brain: on" : "Blind brain: off (2× faster)");
+            getPreferences(MODE_PRIVATE).edit().putBoolean("blind", blindOn).apply(); });
         bottom.addView(pauseBtn, new LinearLayout.LayoutParams(0, 130, 1));
+        bottom.addView(blindBtn, new LinearLayout.LayoutParams(0, 130, 1.3f));
         bottom.addView(reset, new LinearLayout.LayoutParams(0, 130, 1));
         root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
         setContentView(root);
 
         camMgr = (CameraManager) getSystemService(CAMERA_SERVICE);
         sensMgr = (SensorManager) getSystemService(SENSOR_SERVICE);
-        sizeIdx = getPreferences(MODE_PRIVATE).getInt("size", 1);
+        resIdx = getPreferences(MODE_PRIVATE).getInt("res", 0);
+        widthIdx = getPreferences(MODE_PRIVATE).getInt("width", 1);
+        blindOn = getPreferences(MODE_PRIVATE).getBoolean("blind", true);
+        blindBtn.setText(blindOn ? "Blind brain: on" : "Blind brain: off (2× faster)");
         markSize();
     }
 
@@ -168,10 +186,12 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     private void markSize() {
         for (int i = 0; i < 3; i++) {
-            GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60);
-            g.setColor(i == sizeIdx ? 0xFF3BE37F : 0xFF22302A);
-            sizeBtns[i].setBackground(g);
-            sizeBtns[i].setTextColor(i == sizeIdx ? 0xFF062014 : Color.WHITE);
+            for (int row = 0; row < 2; row++) {
+                Button bt = row == 0 ? resBtns[i] : widthBtns[i]; boolean on = i == (row == 0 ? resIdx : widthIdx);
+                GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60);
+                g.setColor(on ? 0xFF3BE37F : 0xFF22302A);
+                bt.setBackground(g); bt.setTextColor(on ? 0xFF062014 : Color.WHITE);
+            }
         }
     }
 
@@ -226,7 +246,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = so == null ? 90 : so;
             StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            Size ys = pick(map.getOutputSizes(ImageFormat.YUV_420_888), 320, 240);
+            Size ys = pick(map.getOutputSizes(ImageFormat.YUV_420_888), 640, 480);
             reader = ImageReader.newInstance(ys.getWidth(), ys.getHeight(), ImageFormat.YUV_420_888, 4);
             reader.setOnImageAvailableListener(this::onImage, camHandler);
             final CameraCharacteristics chf = ch;
@@ -280,7 +300,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             ByteBuffer buf = yp.getBuffer();
             int rs = yp.getRowStride(), ps = yp.getPixelStride(), W = im.getWidth(), H = im.getHeight();
             int side = Math.min(W, H), x0 = (W - side) / 2, y0 = (H - side) / 2;
-            float[] f = new float[s * s];
+            byte[] f = new byte[s * s];
             int step = Math.max(1, side / (s * 3));   // sample a 3×3 grid inside each cell
             for (int oy = 0; oy < s; oy++) for (int ox = 0; ox < s; ox++) {
                 float acc = 0; int n = 0;
@@ -296,7 +316,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     }
                     acc += (buf.get((y0 + sy) * rs + (x0 + sx) * ps) & 0xFF); n++;
                 }
-                f[oy * s + ox] = acc / (n * 255f);
+                f[oy * s + ox] = (byte) Math.round(acc / n);
             }
             synchronized (frameLock) {
                 if (s != S) return;
@@ -347,19 +367,21 @@ public class LearnActivity extends Activity implements SensorEventListener {
     }
 
     // ================================================================== brains
-    private File brainFile(String kind) { return new File(getFilesDir(), "brain_" + kind + "_" + sizeIdx + ".bin"); }
+    private File brainFile(String kind) { return new File(getFilesDir(), "brain_" + kind + "_r" + resIdx + "_w" + widthIdx + ".bin"); }
+
+    private static float[] toF(byte[] b) { float[] f = new float[b.length]; for (int k = 0; k < b.length; k++) f[k] = (b[k] & 0xFF) / 255f; return f; }
 
     private void startBrains() {
         int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
-        S = Brain.SIZES[sizeIdx][0];
-        synchronized (frameLock) { frames = new float[MAXF][]; fN = 0; }
-        motion = new Brain(sizeIdx, 1, threads); blind = new Brain(sizeIdx, 1, threads);
+        S = Brain.RES[resIdx];
+        synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
+        motion = new Brain(resIdx, widthIdx, 1, threads); blind = new Brain(resIdx, widthIdx, 1, threads);
         Snap sn = new Snap();
         long[] st = new long[1];
         loadBrain(motion, "motion", st); loadBrain(blind, "blind", null);
         float[][] h = loadHistory();
         if (h != null) { sn.hCopy = h[0]; sn.hBlind = h[1]; sn.hMotion = h[2]; }
-        sn.steps = st[0]; sn.size = sizeIdx;
+        sn.steps = st[0]; sn.res = resIdx; sn.width = widthIdx;
         snap = sn;
         training = true;
         trainer = new Thread(this::trainLoop, "trainer");
@@ -375,11 +397,11 @@ public class LearnActivity extends Activity implements SensorEventListener {
         motion = blind = null;
     }
 
-    private void switchSize(int si) {
-        if (si == sizeIdx) return;
+    private void switchConfig(int ri, int wi) {
+        if (ri == resIdx && wi == widthIdx) return;
         stopBrains(true);
-        sizeIdx = si;
-        getPreferences(MODE_PRIVATE).edit().putInt("size", si).apply();
+        resIdx = ri; widthIdx = wi;
+        getPreferences(MODE_PRIVATE).edit().putInt("res", ri).putInt("width", wi).apply();
         markSize();
         startBrains();
     }
@@ -425,7 +447,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     /** The learning loop: sample moments from the last minute, learn, and refresh the visuals. */
     private void trainLoop() {
-        final int B = 12;
+        final int B = resIdx == 2 ? 8 : 12;
         Brain mo = motion, bl = blind;
         Snap prev = snap;
         double eC = prev.eCopy, eB = prev.eBlind, eM = prev.eMotion;
@@ -443,27 +465,29 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     long lo = Math.max(0, avail - MAXF + 2), hi = avail - 1 - K;
                     if (hi <= lo) break;
                     long i = lo + (long) (rnd.nextDouble() * (hi - lo));
-                    float[] x, y; long ti, tj;
+                    byte[] xb, yb; long ti, tj;
                     synchronized (frameLock) {
-                        x = frames[(int) (i % MAXF)]; y = frames[(int) ((i + K) % MAXF)];
+                        xb = frames[(int) (i % MAXF)]; yb = frames[(int) ((i + K) % MAXF)];
                         ti = frameT[(int) (i % MAXF)]; tj = frameT[(int) ((i + K) % MAXF)];
                     }
-                    if (x == null || y == null || x.length != mo.S * mo.S || tj - ti > 400_000_000L || tj <= ti) continue;
+                    if (xb == null || yb == null || xb.length != mo.S * mo.S || tj - ti > 400_000_000L || tj <= ti) continue;
+                    float[] x = toF(xb), y = toF(yb);
                     float[] a = action(ti, tj);
                     if (a == null) continue;
                     xs[got] = x; ys[got] = y; as[got] = a; zs[got] = new float[Brain.A]; got++;
                 }
             }
             if (got == B) {
-                float lm, lb;
-                try { lm = mo.train(xs, as, ys); lb = bl.train(xs, zs, ys); }
+                float lm, lb = (float) eB;
+                boolean useBlind = blindOn;
+                try { lm = mo.train(xs, as, ys); if (useBlind) lb = bl.train(xs, zs, ys); }
                 catch (RuntimeException e) { return; }   // brain was shut down (size switch / leaving the screen)
                 double lc = 0;
                 for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k]; lc += e * e; }
                 lc /= B * xs[0].length;
                 double al = steps - s0 < 30 && eC == 0 ? 0.3 : 0.02;
                 if (eC == 0) { eC = lc; eB = lb; eM = lm; }
-                eC += al * (lc - eC); eB += al * (lb - eB); eM += al * (lm - eM);
+                eC += al * (lc - eC); if (useBlind) eB += al * (lb - eB); eM += al * (lm - eM);
                 steps++;
                 msg = null;
                 if (steps % 10 == 0 || nowMs - lastHist > 2000) {
@@ -479,24 +503,26 @@ public class LearnActivity extends Activity implements SensorEventListener {
             if (nowMs - lastViz > 120) {
                 lastViz = nowMs;
                 Snap sn = new Snap();
-                long n; float[] cur = null, old = null, act0 = null;
+                long n; byte[] curB = null, oldB = null; float[] act0 = null;
                 synchronized (frameLock) {
                     n = fN;
-                    for (long j = n - 1; j >= Math.max(K, n - 15) && cur == null; j--) {
-                        float[] c = frames[(int) (j % MAXF)], o = frames[(int) ((j - K) % MAXF)];
+                    for (long j = n - 1; j >= Math.max(K, n - 15) && curB == null; j--) {
+                        byte[] c = frames[(int) (j % MAXF)], o = frames[(int) ((j - K) % MAXF)];
                         if (c == null || o == null) continue;
                         long a = frameT[(int) (j % MAXF)], bb = frameT[(int) ((j - K) % MAXF)];
                         float[] act = action(bb, a);
-                        if (act != null && c.length == mo.S * mo.S) { cur = c; old = o; act0 = act; }
+                        if (act != null && c.length == mo.S * mo.S) { curB = c; oldB = o; act0 = act; }
                     }
                 }
-                if (cur != null) {
+                if (curB != null) {
+                    float[] cur = toF(curB), old = toF(oldB);
                     try { sn.imagined = mo.predict(old, act0); } catch (RuntimeException e) { return; }
                     sn.now = cur;
                     sn.surprise = new float[cur.length];
                     for (int k = 0; k < cur.length; k++) sn.surprise[k] = Math.abs(sn.imagined[k] - cur[k]);
+                    if (steps > 300) sn.moving = Seg.surpriseMask(sn.surprise, mo.S, 3f);
                 }
-                sn.filters = mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.size = sizeIdx;
+                sn.filters = mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn;
                 sn.steps = steps; sn.frames = Math.min(n, MAXF);
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
@@ -538,7 +564,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             cv.drawColor(0xFF0B110E);
             // --- row of three views
             float gap = 8 * d, tw = (W - 2 * m - 2 * gap) / 3f, y0 = 22 * d;
-            String[] names = {"Sees now", "Imagined 0.2 s ago", "Surprise"};
+            String[] names = {"Sees now (pink: moving)", "Imagined 0.2 s ago", "Surprise"};
             for (int i = 0; i < 3; i++) {
                 float x = m + i * (tw + gap);
                 label(cv, names[i], x, y0 - 6 * d, 0xFFB9CDC0, 12, false);
@@ -546,6 +572,14 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 p.setColor(0xFF000000); cv.drawRect(r, p);
                 float[] v = i == 0 ? s.now : i == 1 ? s.imagined : s.surprise;
                 if (v != null && s.S > 0 && v.length == s.S * s.S) cv.drawBitmap(img(v, s.S, i == 2), null, r, px);
+                if (i == 0 && s.moving != null && s.moving.length == s.S * s.S) {
+                    float cs = tw / s.S; p.setColor(0xFFFF4FA3);
+                    for (int yy = 0; yy < s.S; yy++) for (int xx = 0; xx < s.S; xx++) {
+                        int q = yy * s.S + xx; if (s.moving[q] == 0) continue;
+                        boolean edge = xx == 0 || yy == 0 || xx == s.S - 1 || yy == s.S - 1 || s.moving[q - 1] == 0 || s.moving[q + 1] == 0 || s.moving[q - s.S] == 0 || s.moving[q + s.S] == 0;
+                        if (edge) cv.drawRect(x + xx * cs, y0 + yy * cs, x + (xx + 1) * cs, y0 + (yy + 1) * cs, p);
+                    }
+                }
             }
             float y = y0 + tw + 20 * d;
             // --- learning curves
@@ -580,12 +614,13 @@ public class LearnActivity extends Activity implements SensorEventListener {
             for (int a = 0; a < 3; a++) { p.setColor(cols[a]); cv.drawRect(lx, y - 9 * d, lx + 10 * d, y + 1 * d, p); label(cv, ln[a], lx + 14 * d, y, 0xFFB9CDC0, 11, false); lx += (W - 2 * m) / 3f; }
             y += 22 * d;
             // --- headline + stats
-            String head = s.eBlind > 0 && s.steps > 50
+            String head = !s.blindOn ? "Blind comparison off: learning at full speed"
+                    : s.eBlind > 0 && s.steps > 50
                     ? String.format(Locale.US, "Knowing its own movement cuts its error by %.0f%%", 100 * (1 - s.eMotion / s.eBlind))
                     : "Learning to predict the next view…";
             label(cv, head, m, y, 0xFFFFFFFF, 14, true);
             y += 20 * d;
-            label(cv, String.format(Locale.US, "%s brain · %,d learning steps · %.1f steps/s · remembers %d views", Brain.SIZE_NAMES[s.size], s.steps, s.sps, s.frames), m, y, 0xFF9FB1A6, 11, false);
+            label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s · %d views", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps, s.frames), m, y, 0xFF9FB1A6, 11, false);
             y += 14 * d;
             // --- first-layer filters
             if (s.filters != null && y + 40 * d < H) {
