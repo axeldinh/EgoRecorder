@@ -2,6 +2,9 @@
 // Same maths as Brain.Conv in Java; inner loops are written as straight, branch-free passes over rows so the
 // compiler turns them into vector (NEON on the phone, AVX on a PC) instructions.
 #include <jni.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#define restrict __restrict   /* MSVC spells it differently */
+#endif
 #include <stdlib.h>
 #include <string.h>
 

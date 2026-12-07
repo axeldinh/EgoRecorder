@@ -1,0 +1,96 @@
+name: Build desktop apps
+on:
+  push:
+    branches: [main]
+    paths: ['desktop/**', 'app/src/main/java/**', 'app/src/main/cpp/**', '.github/workflows/desktop.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  # The graphics-card engine must give the same numbers as the processor engine (Mesa software OpenGL under a virtual screen).
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - run: sudo apt-get update && sudo apt-get install -y xvfb libgl1-mesa-dri libglx-mesa0 mesa-utils
+      - name: Native convolutions
+        run: |
+          mkdir -p native
+          gcc -O3 -ffast-math -fno-finite-math-only -shared -fPIC -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -o native/libbrainnative.so app/src/main/cpp/brainnative.c
+      - name: Build
+        working-directory: desktop
+        run: gradle --no-daemon fatJar -PlwjglNatives=natives-linux
+      - name: GPU engine matches CPU engine
+        run: LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -s "-screen 0 640x480x24" java -Djava.library.path=native -cp desktop/build/app/minibrain.jar org.minibrain.egorecorder.DesktopGpuCheck
+      - name: Webcam library has Windows and Apple Silicon binaries
+        run: unzip -l desktop/build/app/minibrain.jar | grep -E "openpnp-capture" | head
+
+  package:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, natives: natives-windows, asset: MiniBrain-Windows.zip }
+          - { os: macos-latest, natives: natives-macos-arm64, asset: MiniBrain-macOS-AppleSilicon.dmg }
+          - { os: macos-15-intel, natives: natives-macos, asset: MiniBrain-macOS-Intel.dmg }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Build jar
+        working-directory: desktop
+        run: gradle --no-daemon fatJar -PlwjglNatives=${{ matrix.natives }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Native convolutions (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: cl /nologo /O2 /fp:fast /LD /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32" app\src\main\cpp\brainnative.c /Fe:desktop\build\app\brainnative.dll
+      - name: Native convolutions (macOS)
+        if: runner.os == 'macOS'
+        run: clang -O3 -ffast-math -fno-finite-math-only -dynamiclib -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" -o desktop/build/app/libbrainnative.dylib app/src/main/cpp/brainnative.c
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          rm -f desktop/build/app/*.lib desktop/build/app/*.exp desktop/build/app/*.obj
+          jpackage --type app-image --name MiniBrain --app-version 1.0 --vendor MiniBrain --input desktop/build/app --main-jar minibrain.jar \
+            --main-class org.minibrain.egorecorder.DesktopApp --java-options '-Djava.library.path=$APPDIR' --java-options '-Xmx6g' --dest out
+          cd out && 7z a -tzip ../${{ matrix.asset }} MiniBrain > /dev/null
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          jpackage --type app-image --name MiniBrain --app-version 1.0 --vendor MiniBrain --input desktop/build/app --main-jar minibrain.jar \
+            --main-class org.minibrain.egorecorder.DesktopApp --java-options '-Djava.library.path=$APPDIR' --java-options '-Xmx6g' --dest out
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'MiniBrain learns from what your camera sees. Nothing leaves your computer.'" out/MiniBrain.app/Contents/Info.plist
+          codesign --force --deep -s - out/MiniBrain.app
+          hdiutil create -volname MiniBrain -srcfolder out/MiniBrain.app -ov -format UDZO ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v4
+        with: { name: '${{ matrix.asset }}', path: '${{ matrix.asset }}' }
+
+  publish:
+    needs: package
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - run: ls -la dist
+      - name: Publish as the "desktop" release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: desktop
+          name: MiniBrain for Windows and macOS (latest build)
+          body: |
+            Windows: download MiniBrain-Windows.zip, unzip it, open the MiniBrain folder and run MiniBrain.exe. If Windows SmartScreen warns, choose "More info" → "Run anyway" (the app isn't signed).
+            Mac: download the .dmg for your Mac (Apple Silicon = M1/M2/M3/M4, otherwise Intel), drag MiniBrain to Applications. The first time, right-click it → Open → Open (the app isn't notarised). Allow camera access when asked.
+          files: dist/*
+          make_latest: false

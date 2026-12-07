@@ -36,3 +36,12 @@ Records **video, motion sensors and sound on one clock**, for training a world m
 Install: open the **latest** release on your phone, download `EgoRecorder.apk`, allow "install unknown apps" for your browser when asked.
 
 Built by GitHub Actions on every push (`.github/workflows/build.yml`).
+
+## MiniBrain for Windows and macOS (`desktop/`)
+
+The same brains, learning live from the computer's camera (download from the **desktop** release: `MiniBrain-Windows.zip`, `MiniBrain-macOS-AppleSilicon.dmg`, `MiniBrain-macOS-Intel.dmg`).
+- **Learn**: predicts the camera's view 0.2 s ahead. A webcam doesn't move, so there's no self-motion: it learns how the scene moves by itself (you, your hands, what you show it). Detail up to 256 px, brain sizes Small→Giant. "Imagine the next 5 s" lets it continue the scene on its own.
+- **Objects**: hold the Teach button (or Space) while turning a thing in front of the camera, name it; it then recognises it from other sides. Same method and file format as the phone.
+- Engines: native C convolutions on every platform; on Windows the whole learning step can run on the graphics card (OpenGL 4.3 compute, the same shaders as the phone, checked against the processor engine at start-up and in CI). Macs have no OpenGL compute shaders, so they use the processor.
+- Brains and taught objects are kept in `~/MiniBrain`. No camera? It shows a practice scene instead.
+- Java 21 + Swing, packaged with jpackage by `.github/workflows/desktop.yml` (no Java install needed).
