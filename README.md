@@ -7,7 +7,8 @@ Two screens:
 - Learning curves for three predictors trained on the same moments: copying the last view (no learning), a blind brain (no movement data) and a brain that knows its movement. The gap between the last two is what self-motion knowledge buys.
 - Its first-layer visual filters, live.
 - Two independent settings: **Detail** 32 / 64 / 128 px (the network gets one extra level per doubling, so its core is always 8×8 and can follow turns at any detail) and **Brain size** Small / Medium / Large (channel width). Each combination keeps its own saved brain; "New brain" starts over.
-- "Blind brain" switch: turn off the comparison brain to learn twice as fast.
+- **GPU engine** (default on): the whole learning step of the predictor runs as OpenGL ES 3.1 compute shaders on the phone's GPU (`GpuShaders.java`, `GpuBrain.java`, `AndroidGpu.java`); only the updated parameters come back each step. At start-up it must match the CPU engine's gradients (self-test), otherwise the app falls back to the CPU. Verified off the phone against the CPU engine at every size (gradient agreement ~1e-7). "GPU: off" switches back to the native CPU engine.
+- "Blind" switch: turn off the comparison brain to learn twice as fast.
 - Pink outlines on the live view: regions it could not predict (things moving on their own). Unsupervised, from prediction error.
 - It remembers the last ~60 s of views and trains on random moments from them.
 

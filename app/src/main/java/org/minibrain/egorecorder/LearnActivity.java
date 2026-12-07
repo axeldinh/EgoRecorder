@@ -96,7 +96,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     // ---- brains & training
     private volatile int resIdx = 0, widthIdx = 1;
-    private volatile boolean blindOn = true;
+    private volatile boolean blindOn = true, useGpu = true;
+    private Button gpuBtn;
     private Brain motion, blind;
     private Thread trainer;
     private volatile boolean training = false, paused = false;
@@ -107,7 +108,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         float[] now, imagined, surprise, filters; int[] moving; int S, C1;
         long steps; double sps; long frames; int res, width; boolean blindOn = true;
         float[] hCopy = new float[0], hBlind = new float[0], hMotion = new float[0];
-        double eCopy, eBlind, eMotion; String msg = "Point the camera around and move. Learning starts after a few seconds.";
+        double eCopy, eBlind, eMotion; String engine = ""; String msg = "Point the camera around and move. Learning starts after a few seconds.";
     }
     private volatile Snap snap = new Snap();
 
@@ -161,12 +162,16 @@ public class LearnActivity extends Activity implements SensorEventListener {
         pauseBtn.setOnClickListener(v -> { paused = !paused; pauseBtn.setText(paused ? "Resume learning" : "Pause learning"); });
         Button reset = pill("New brain");
         reset.setOnClickListener(v -> resetBrain());
-        blindBtn = pill("Blind brain: on");
-        blindBtn.setOnClickListener(v -> { blindOn = !blindOn; blindBtn.setText(blindOn ? "Blind brain: on" : "Blind brain: off (2× faster)");
+        blindBtn = pill("Blind: on");
+        blindBtn.setOnClickListener(v -> { blindOn = !blindOn; blindBtn.setText(blindOn ? "Blind: on" : "Blind: off");
             getPreferences(MODE_PRIVATE).edit().putBoolean("blind", blindOn).apply(); });
         bottom.addView(pauseBtn, new LinearLayout.LayoutParams(0, 130, 1));
         bottom.addView(blindBtn, new LinearLayout.LayoutParams(0, 130, 1.3f));
         bottom.addView(reset, new LinearLayout.LayoutParams(0, 130, 1));
+        gpuBtn = pill("GPU: on");
+        gpuBtn.setOnClickListener(v -> { useGpu = !useGpu; gpuBtn.setText(useGpu ? "GPU: on" : "GPU: off");
+            getPreferences(MODE_PRIVATE).edit().putBoolean("gpu", useGpu).apply(); stopBrains(true); startBrains(); });
+        bottom.addView(gpuBtn, new LinearLayout.LayoutParams(0, 130, 0.9f));
         root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
         setContentView(root);
 
@@ -175,7 +180,9 @@ public class LearnActivity extends Activity implements SensorEventListener {
         resIdx = getPreferences(MODE_PRIVATE).getInt("res", 0);
         widthIdx = getPreferences(MODE_PRIVATE).getInt("width", 1);
         blindOn = getPreferences(MODE_PRIVATE).getBoolean("blind", true);
-        blindBtn.setText(blindOn ? "Blind brain: on" : "Blind brain: off (2× faster)");
+        useGpu = getPreferences(MODE_PRIVATE).getBoolean("gpu", true);
+        gpuBtn.setText(useGpu ? "GPU: on" : "GPU: off");
+        blindBtn.setText(blindOn ? "Blind: on" : "Blind: off");
         markSize();
     }
 
@@ -449,8 +456,47 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private void setMsg(String m) { Snap s = snap; s.msg = m; dash.postInvalidate(); }
 
     /** The learning loop: sample moments from the last minute, learn, and refresh the visuals. */
+    /** Sets up the GPU engine (with a self-test against the CPU engine), runs the learning loop, then brings everything back from the GPU. */
     private void trainLoop() {
         final int B = resIdx == 2 ? 8 : 12;
+        Brain mo = motion, bl = blind;
+        String engine = NativeConv.OK ? "native CPU" : "Java CPU";
+        GpuApi gpu = null; GpuBrain gm = null, gbl = null;
+        if (useGpu) {
+            try {
+                gpu = new AndroidGpu();
+                gm = new GpuBrain(mo, gpu, B); gbl = new GpuBrain(bl, gpu, B);
+                String err = gpuSelfTest(mo, gm, B);
+                if (err != null) throw new IllegalStateException(err);
+                engine = "GPU (" + gpu.renderer() + ")";
+            } catch (Throwable e) {
+                if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
+                gpu = null; gm = gbl = null;
+                String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                engine = (NativeConv.OK ? "native CPU" : "Java CPU") + " (GPU off: " + (m.length() > 40 ? m.substring(0, 40) + "…" : m) + ")";
+            }
+        }
+        try { trainLoopBody(B, gm, gbl, engine); }
+        finally {
+            if (gm != null) try { gm.syncAll(); gbl.syncAll(); } catch (Throwable ignored) { }
+            if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** Compares the GPU gradients with the verified CPU engine on a random batch; returns null if they agree. */
+    private static String gpuSelfTest(Brain b, GpuBrain g, int B) {
+        Random r = new Random(5); int n = b.S * b.S;
+        float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
+        for (int i = 0; i < B; i++) { for (int k = 0; k < n; k++) { xs[i][k] = r.nextFloat(); ys[i][k] = r.nextFloat(); } for (int k = 0; k < Brain.A; k++) as[i][k] = (float) r.nextGaussian() * 0.3f; }
+        float[] gc = new float[b.P.length];
+        for (int i = 0; i < B; i++) { Brain.Pass p = b.new Pass(xs[i], as[i]); p.forward(); p.backward(ys[i], gc); }
+        float[] gg = g.gradients(xs, as, ys);
+        double num = 0, den = 0; for (int k = 0; k < gc.length; k++) { double d = gc[k] - gg[k]; num += d * d; den += (double) gc[k] * gc[k]; }
+        double rel = Math.sqrt(num / Math.max(den, 1e-30));
+        return rel < 1e-3 ? null : String.format(Locale.US, "self-test mismatch %.1e", rel);
+    }
+
+    private void trainLoopBody(final int B, GpuBrain gm, GpuBrain gbl, String engine) {
         Brain mo = motion, bl = blind;
         Snap prev = snap;
         double eC = prev.eCopy, eB = prev.eBlind, eM = prev.eMotion;
@@ -483,7 +529,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             if (got == B) {
                 float lm, lb = (float) eB;
                 boolean useBlind = blindOn;
-                try { lm = mo.train(xs, as, ys); if (useBlind) lb = bl.train(xs, zs, ys); }
+                try { lm = gm != null ? gm.train(xs, as, ys) : mo.train(xs, as, ys); if (useBlind) lb = gbl != null ? gbl.train(xs, zs, ys) : bl.train(xs, zs, ys); }
                 catch (RuntimeException e) { return; }   // brain was shut down (size switch / leaving the screen)
                 double lc = 0;
                 for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k]; lc += e * e; }
@@ -525,7 +571,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     for (int k = 0; k < cur.length; k++) sn.surprise[k] = Math.abs(sn.imagined[k] - cur[k]);
                     if (steps > 300) sn.moving = Seg.surpriseMask(sn.surprise, mo.S, 3f);
                 }
-                sn.filters = mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn;
+                sn.filters = mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine;
                 sn.steps = steps; sn.frames = Math.min(n, MAXF);
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
@@ -623,7 +669,9 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     : "Learning to predict the next view…";
             label(cv, head, m, y, 0xFFFFFFFF, 14, true);
             y += 20 * d;
-            label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s · %s engine", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps, NativeConv.OK ? "native" : "Java"), m, y, 0xFF9FB1A6, 11, false);
+            label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps), m, y, 0xFF9FB1A6, 11, false);
+            y += 14 * d;
+            label(cv, "Engine: " + s.engine, m, y, 0xFF9FB1A6, 11, false);
             y += 14 * d;
             // --- first-layer filters
             if (s.filters != null && y + 40 * d < H) {
