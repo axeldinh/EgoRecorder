@@ -273,4 +273,58 @@ final class GpuShaders {
         " int iq=(ci+3)/4, rr=(o/8)*iq+i/4, cb=(o%8)*4+i%4;\n" +
         " float s=0.0; for(int c=0;c<chunks;c++) s+=Q[((rr*chunks+c)*32+cb)*10+k];\n" +
         " if(k==9) G[bOff+o]+=s; else G[off+oi*9+k]+=s; }\n";
+
+    // ------------------------------------------------------------------ texture-read kernels
+    // Same maths as the simple kernels, but every read-only input is fetched through a buffer texture
+    // (texelFetch). Phone GPUs (Adreno, Mali) serve texture reads from a dedicated cache, while plain
+    // storage-buffer reads often skip it. Needs OpenGL ES 3.2 (or desktop GL with ES 3.2 compatibility).
+    static final String HEADT = "#version 320 es\nprecision highp float;\nprecision highp int;\nprecision highp samplerBuffer;\nuniform int u[8];\nuniform float f[4];\n";
+
+    /** textures 0 P, 1 in ; storage 0 out.   u: B ci co st H off bOff Ho */
+    static final String CONV_FWD_X = HEADT + "layout(local_size_x=64) in;\n" +
+        "layout(binding=0) uniform highp samplerBuffer TP;\nlayout(binding=1) uniform highp samplerBuffer TX;\n" +
+        "layout(std430,binding=0) writeonly buffer BO{float Y[];};\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],bOff=u[6],Ho=u[7]; int cq=(co+3)/4;\n" +
+        " int id=" + GID + "; if(id>=B*cq*Ho*Ho) return;\n" +
+        " int x=id%Ho, y=(id/Ho)%Ho, q=(id/(Ho*Ho))%cq, b=id/(Ho*Ho*cq); int o0=q*4;\n" +
+        " int n=min(4,co-o0); vec4 s=vec4(0.0);\n" +
+        " for(int j=0;j<4;j++) if(j<n) s[j]=texelFetch(TP,bOff+o0+j).x;\n" +
+        " int ws=ci*9;\n" +
+        " for(int i=0;i<ci;i++){ int ib=(b*ci+i)*H*H;\n" +
+        "  for(int ky=0;ky<3;ky++){ int iy=y*st+ky-1; if(iy<0||iy>=H) continue;\n" +
+        "   for(int kx=0;kx<3;kx++){ int ix=x*st+kx-1; if(ix<0||ix>=H) continue; float v=texelFetch(TX,ib+iy*H+ix).x; int t=off+o0*ws+i*9+ky*3+kx;\n" +
+        "    s+=v*vec4(texelFetch(TP,t).x, n>1?texelFetch(TP,t+ws).x:0.0, n>2?texelFetch(TP,t+2*ws).x:0.0, n>3?texelFetch(TP,t+3*ws).x:0.0); } } }\n" +
+        " for(int j=0;j<4;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=s[j]; }\n";
+
+    /** textures 0 P, 1 dout ; storage 0 din.   u: B ci co st H off Ho */
+    static final String CONV_BWD_DATA_X = HEADT + "layout(local_size_x=64) in;\n" +
+        "layout(binding=0) uniform highp samplerBuffer TP;\nlayout(binding=1) uniform highp samplerBuffer TD;\n" +
+        "layout(std430,binding=0) writeonly buffer BO{float O[];};\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],Ho=u[6]; int cq=(ci+3)/4;\n" +
+        " int id=" + GID + "; if(id>=B*cq*H*H) return;\n" +
+        " int x=id%H, y=(id/H)%H, q=(id/(H*H))%cq, b=id/(H*H*cq); int i0=q*4; int n=min(4,ci-i0); vec4 s=vec4(0.0);\n" +
+        " for(int ky=0;ky<3;ky++){ int ty=y+1-ky; if(ty<0) continue; if(st==2){ if((ty&1)!=0) continue; ty>>=1; } if(ty>=Ho) continue;\n" +
+        "  for(int kx=0;kx<3;kx++){ int tx=x+1-kx; if(tx<0) continue; if(st==2){ if((tx&1)!=0) continue; tx>>=1; } if(tx>=Ho) continue;\n" +
+        "   int t=ky*3+kx;\n" +
+        "   for(int o=0;o<co;o++){ float d=texelFetch(TD,((b*co+o)*Ho+ty)*Ho+tx).x; int wb=off+(o*ci+i0)*9+t;\n" +
+        "    s+=d*vec4(texelFetch(TP,wb).x, n>1?texelFetch(TP,wb+9).x:0.0, n>2?texelFetch(TP,wb+18).x:0.0, n>3?texelFetch(TP,wb+27).x:0.0); } } }\n" +
+        " for(int j=0;j<4;j++) if(j<n) O[((b*ci+i0+j)*H+y)*H+x]=s[j]; }\n";
+
+    /** Weight grads stage 1, texture reads.  textures 0 dout, 1 in ; storage 0 partial.  u: B ci co st H chunks per Ho */
+    static final String CONV_BWD_W_PART_X = HEADT + "layout(local_size_x=64) in;\n" +
+        "layout(binding=0) uniform highp samplerBuffer TD;\nlayout(binding=1) uniform highp samplerBuffer TX;\n" +
+        "layout(std430,binding=0) writeonly buffer BQ{float Q[];};\n" +
+        "shared float acc[64*10];\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],chunks=u[5],per=u[6],Ho=u[7];\n" +
+        " int grp=" + WID + "; bool live=grp<co*ci*chunks; int gg=live?grp:0; int ch=gg%chunks, oi=gg/chunks, o=oi/ci, i=oi%ci, t=int(gl_LocalInvocationID.x);\n" +
+        " float s[10]; for(int k=0;k<10;k++) s[k]=0.0;\n" +
+        " int N=B*Ho*Ho, p0=ch*per, p1=live?min(N,p0+per):p0;\n" +
+        " for(int p=p0+t;p<p1;p+=64){ int x=p%Ho, y=(p/Ho)%Ho, b=p/(Ho*Ho); float d=texelFetch(TD,((b*co+o)*Ho+y)*Ho+x).x; s[9]+=d;\n" +
+        "  int ib=(b*ci+i)*H*H;\n" +
+        "  for(int ky=0;ky<3;ky++){ int iy=y*st+ky-1; if(iy<0||iy>=H) continue;\n" +
+        "   for(int kx=0;kx<3;kx++){ int ix=x*st+kx-1; if(ix<0||ix>=H) continue; s[ky*3+kx]+=d*texelFetch(TX,ib+iy*H+ix).x; } } }\n" +
+        " for(int k=0;k<10;k++) acc[t*10+k]=s[k];\n" +
+        " barrier();\n" +
+        " for(int w=32;w>0;w>>=1){ if(t<w) for(int k=0;k<10;k++) acc[t*10+k]+=acc[(t+w)*10+k]; barrier(); }\n" +
+        " if(t==0&&live) for(int k=0;k<10;k++) Q[grp*10+k]=acc[k]; }\n";
 }

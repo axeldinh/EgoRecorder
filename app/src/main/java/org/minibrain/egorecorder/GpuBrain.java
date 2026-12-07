@@ -14,14 +14,20 @@ final class GpuBrain {
     final int bP, bG, bM, bV, bX, bY, bA, bOut, bDOut, bLoss, bF, bB1, bDB1, bDF, bQ;
     final int[] bEnc, bDec, bUps, bDEnc, bDDec, bDU;
     final float[] lossTmp; float lastLoss = 0; int sinceLoss = LOSS_EVERY;
-    /** tiled = the shared-memory kernels (faster); false = the simpler per-pixel kernels (fallback) */
-    final boolean tiled;
+    /** Convolution kernel sets: TILED = shared-memory tiles; SIMPLE = one pixel per thread, storage-buffer reads;
+     *  TEXTURE = like SIMPLE but reads through buffer textures (the texture cache). Which is fastest depends on the GPU. */
+    static final int TILED = 0, SIMPLE = 1, TEXTURE = 2;
+    static final String[] KIND_NAMES = {"tiled", "simple", "texture"};
+    final int kind; final boolean tiled, tex;
 
-    GpuBrain(Brain br, GpuApi gl, int batch) { this(br, gl, batch, true); }
-    GpuBrain(Brain br, GpuApi gl, int batch, boolean tiled) {
-        this.br = br; this.gl = gl; this.B = batch; this.tiled = tiled;
-        pConvF = gl.program(tiled ? GpuShaders.CONV_FWD_T : GpuShaders.CONV_FWD4); pConvBD = gl.program(tiled ? GpuShaders.CONV_BWD_DATA_T : GpuShaders.CONV_BWD_DATA4);
-        pPart = gl.program(tiled ? GpuShaders.CONV_BWD_W_T : GpuShaders.CONV_BWD_W_PART); pReduce = gl.program(tiled ? GpuShaders.CONV_BWD_W_T_REDUCE : GpuShaders.CONV_BWD_W_REDUCE);
+    GpuBrain(Brain br, GpuApi gl, int batch) { this(br, gl, batch, TILED); }
+    GpuBrain(Brain br, GpuApi gl, int batch, boolean tiled) { this(br, gl, batch, tiled ? TILED : SIMPLE); }
+    GpuBrain(Brain br, GpuApi gl, int batch, int kind) {
+        this.br = br; this.gl = gl; this.B = batch; this.kind = kind; this.tiled = kind == TILED; this.tex = kind == TEXTURE;
+        pConvF = gl.program(tiled ? GpuShaders.CONV_FWD_T : tex ? GpuShaders.CONV_FWD_X : GpuShaders.CONV_FWD4);
+        pConvBD = gl.program(tiled ? GpuShaders.CONV_BWD_DATA_T : tex ? GpuShaders.CONV_BWD_DATA_X : GpuShaders.CONV_BWD_DATA4);
+        pPart = gl.program(tiled ? GpuShaders.CONV_BWD_W_T : tex ? GpuShaders.CONV_BWD_W_PART_X : GpuShaders.CONV_BWD_W_PART);
+        pReduce = gl.program(tiled ? GpuShaders.CONV_BWD_W_T_REDUCE : GpuShaders.CONV_BWD_W_REDUCE);
         pRelu = gl.program(GpuShaders.RELU); pReluB = gl.program(GpuShaders.RELU_BACK); pAdd = gl.program(GpuShaders.ADD); pZero = gl.program(GpuShaders.ZERO);
         pUp = gl.program(GpuShaders.UP); pUpB = gl.program(GpuShaders.UP_BACK); pFilm = gl.program(GpuShaders.FILM_FWD);
         pFilmDe = gl.program(GpuShaders.FILM_BWD_DE); pFilmP = gl.program(GpuShaders.FILM_BWD_P);
@@ -53,9 +59,10 @@ final class GpuBrain {
         for (int k = 1; k <= br.L; k++) { if (c == br.down[k] || c == br.up[k]) return br.hs(k - 1); }
         return br.hs(br.L);
     }
-    /** split the positions so the weight-gradient pass keeps ~512 workgroups busy */
+    /** split the positions so the weight-gradient pass keeps ≥512 workgroups busy and no workgroup walks more than
+     *  ~4k positions (long-running workgroups starve the GPU and can trip the phone's GPU watchdog) */
     private static int chunks(Brain.Conv c, int N) {
-        int want = (512 + c.co * c.ci - 1) / (c.co * c.ci);
+        int want = Math.max((512 + c.co * c.ci - 1) / (c.co * c.ci), (N + 4095) / 4096);
         return Math.max(1, Math.min(want, (N + 255) / 256));
     }
     static int groups(int n) { return (n + 63) / 64; }
@@ -67,7 +74,9 @@ final class GpuBrain {
         int Ho = H / c.st;
         if (tiled) { int nt = Ho / 8; gl.run(pConvF, new int[]{bP, in, out}, new int[]{Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, null, Bc * ((c.co + 7) / 8) * nt * nt); return; }
         int n = Bc * ((c.co + 3) / 4) * Ho * Ho;
-        gl.run(pConvF, new int[]{bP, in, out}, new int[]{Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, null, groups(n));
+        int[] u = {Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho};
+        if (tex) gl.runT(pConvF, new int[]{out}, new int[]{bP, in}, u, null, groups(n));
+        else gl.run(pConvF, new int[]{bP, in, out}, u, null, groups(n));
     }
     /** weight grads into G (two stages); data grads into din (skipped if din < 0) */
     private void convBack(Brain.Conv c, int in, int H, int dout, int din) {
@@ -80,9 +89,14 @@ final class GpuBrain {
             return;
         }
         int N = B * Ho * Ho, ch = chunks(c, N), per = (N + ch - 1) / ch;
-        gl.run(pPart, new int[]{dout, in, bQ}, new int[]{B, c.ci, c.co, c.st, H, ch, per, Ho}, null, c.co * c.ci * ch);
+        int[] up = {B, c.ci, c.co, c.st, H, ch, per, Ho}, ud = {B, c.ci, c.co, c.st, H, c.off, Ho, 0};
+        if (tex) gl.runT(pPart, new int[]{bQ}, new int[]{dout, in}, up, null, c.co * c.ci * ch);
+        else gl.run(pPart, new int[]{dout, in, bQ}, up, null, c.co * c.ci * ch);
         gl.run(pReduce, new int[]{bQ, bG}, new int[]{c.co, c.ci, ch, c.off, c.bOff, 0, 0, 0}, null, groups(c.co * c.ci * 10));
-        if (din >= 0) gl.run(pConvBD, new int[]{bP, dout, din}, new int[]{B, c.ci, c.co, c.st, H, c.off, Ho, 0}, null, groups(B * ((c.ci + 3) / 4) * H * H));
+        if (din >= 0) {
+            if (tex) gl.runT(pConvBD, new int[]{din}, new int[]{bP, dout}, ud, null, groups(B * ((c.ci + 3) / 4) * H * H));
+            else gl.run(pConvBD, new int[]{bP, dout, din}, ud, null, groups(B * ((c.ci + 3) / 4) * H * H));
+        }
     }
     private void relu(int a, int n) { gl.run(pRelu, new int[]{a}, new int[]{n, 0, 0, 0, 0, 0, 0, 0}, null, groups(n)); }
     private void reluBack(int d, int act, int n) { gl.run(pReluB, new int[]{d, act}, new int[]{n, 0, 0, 0, 0, 0, 0, 0}, null, groups(n)); }

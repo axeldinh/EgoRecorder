@@ -135,11 +135,15 @@ final class LearnView extends JPanel implements Webcam.Listener {
         GpuApi gpu = null; GpuBrain gb = null; String engine = NativeConv.OK ? "processor, native C" : "processor, Java";
         if (useGpu && DesktopGpu.available()) {
             try {
-                gpu = new DesktopGpu(); gb = new GpuBrain(br, gpu, B, true);
-                String err = selfTest(br, gb, B);
-                if (err != null) { gpu.release(); gpu = new DesktopGpu(); gb = new GpuBrain(br, gpu, B, false); err = selfTest(br, gb, B); }
+                String err = null;
+                for (int k : new int[]{GpuBrain.TILED, GpuBrain.TEXTURE, GpuBrain.SIMPLE}) {   // first set that matches the CPU maths
+                    try { gpu = new DesktopGpu(); gb = new GpuBrain(br, gpu, B, k); err = selfTest(br, gb, B); } catch (Throwable t) { err = String.valueOf(t.getMessage()); }
+                    if (err == null) break;
+                    if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
+                    gpu = null; gb = null;
+                }
                 if (err != null) throw new IllegalStateException(err);
-                engine = "graphics card, " + (gb.tiled ? "tiled" : "simple") + " kernels (" + gpu.renderer() + ")";
+                engine = "graphics card, " + GpuBrain.KIND_NAMES[gb.kind] + " kernels (" + gpu.renderer() + ")";
             } catch (Throwable e) {
                 if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
                 gpu = null; gb = null; engine += " (GPU off: " + e.getMessage() + ")";

@@ -468,19 +468,22 @@ public class LearnActivity extends Activity implements SensorEventListener {
         if (useGpu) {
             try {
                 String key = "kern_r" + resIdx + "_w" + widthIdx, pref = getPreferences(MODE_PRIVATE).getString(key, null);
-                boolean tiled;
-                if (pref == null) { setMsg("Finding the fastest way to run this brain on the GPU…"); tiled = fasterKernel(mo, B)[0] >= 0; }
-                else tiled = pref.equals("tiled");
-                gpu = new AndroidGpu(); gm = new GpuBrain(mo, gpu, B, tiled);
-                String err = gpuSelfTest(mo, gm, B);
-                if (err != null && tiled) {      // the fast kernels misbehave on this GPU: fall back to the simple ones
-                    gpu.release(); gpu = null; tiled = false;
-                    gpu = new AndroidGpu(); gm = new GpuBrain(mo, gpu, B, false); err = gpuSelfTest(mo, gm, B);
+                int kind = -1;
+                if (pref != null) for (int k = 0; k < 3; k++) if (pref.equals(GpuBrain.KIND_NAMES[k])) kind = k;
+                if (kind < 0) { setMsg("Finding the fastest way to run this brain on the GPU…"); Bench bn = bench(mo, B); kind = bn.best; if (kind < 0) throw new IllegalStateException(bn.err[1]); }
+                String err = null;
+                // the chosen kernels first; if they don't match the CPU maths on this GPU, try the others
+                for (int k : new int[]{kind, GpuBrain.SIMPLE, GpuBrain.TEXTURE, GpuBrain.TILED}) {
+                    try { gpu = new AndroidGpu(); gm = new GpuBrain(mo, gpu, B, k); err = gpuSelfTest(mo, gm, B); }
+                    catch (Throwable t) { err = t.getMessage(); }
+                    if (err == null) { kind = k; break; }
+                    if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
+                    gpu = null; gm = null;
                 }
                 if (err != null) throw new IllegalStateException(err);
-                getPreferences(MODE_PRIVATE).edit().putString(key, tiled ? "tiled" : "plain").apply();
-                gbl = new GpuBrain(bl, gpu, B, tiled);
-                engine = "GPU, " + (tiled ? "tiled" : "simple") + " kernels, batch " + B + " (" + gpu.renderer() + ")";
+                getPreferences(MODE_PRIVATE).edit().putString(key, GpuBrain.KIND_NAMES[kind]).apply();
+                // the blind twin learns on the processor at the same time as the GPU trains the main brain
+                engine = "GPU, " + GpuBrain.KIND_NAMES[kind] + " kernels, batch " + B + " (" + gpu.renderer() + "); blind twin on the CPU in parallel";
             } catch (Throwable e) {
                 if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
                 gpu = null; gm = gbl = null;
@@ -490,30 +493,49 @@ public class LearnActivity extends Activity implements SensorEventListener {
         }
         try { trainLoopBody(B, gm, gbl, engine); }
         finally {
-            if (gm != null) try { gm.syncAll(); gbl.syncAll(); } catch (Throwable ignored) { }
+            if (gm != null) try { gm.syncAll(); } catch (Throwable ignored) { }
             if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
         }
     }
 
-    /** Times both GPU kernel sets on this brain. Returns {+1 tiled faster | −1 simple faster, samples/s tiled, samples/s simple}.
-     *  Leaves the brain untouched (training happens on GPU copies). */
-    static double[] fasterKernel(Brain br, int B) {
-        double[] sps = new double[2]; int t0 = br.t;
-        for (int k = 0; k < 2; k++) {
+    /** Result of timing the three GPU kernel sets: views learned per second (0 = failed, with the reason). */
+    static final class Bench { double[] sps = new double[3]; String[] err = new String[3]; int best = -1; }
+
+    /** Times every GPU kernel set on this brain (on GPU copies; the brain itself is untouched). */
+    static Bench bench(Brain br, int B) {
+        Bench r = new Bench(); int t0 = br.t; double bestS = 0;
+        for (int k = 0; k < 3; k++) {
             GpuApi g = null;
             try {
-                g = new AndroidGpu(); GpuBrain gb = new GpuBrain(br, g, B, k == 0);
-                int n = br.S * br.S; Random r = new Random(1);
+                g = new AndroidGpu(); GpuBrain gb = new GpuBrain(br, g, B, k);
+                int n = br.S * br.S; Random rr = new Random(1);
                 float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
-                for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = r.nextFloat(); ys[b][q] = r.nextFloat(); }
+                for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = rr.nextFloat(); ys[b][q] = rr.nextFloat(); }
                 gb.train(xs, as, ys); g.finish();
                 long s0 = System.nanoTime(); int steps = 0;
                 while (steps < 2 || (steps < 20 && System.nanoTime() - s0 < 1_500_000_000L)) { gb.train(xs, as, ys); g.finish(); steps++; }
-                sps[k] = steps * B / ((System.nanoTime() - s0) / 1e9);
-            } catch (Throwable e) { sps[k] = 0; }
+                r.sps[k] = steps * B / ((System.nanoTime() - s0) / 1e9);
+                if (r.sps[k] > bestS) { bestS = r.sps[k]; r.best = k; }
+            } catch (Throwable e) { r.sps[k] = 0; r.err[k] = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage(); }
             finally { if (g != null) try { g.release(); } catch (Throwable ignored) { } br.t = t0; }
         }
-        return new double[]{sps[0] >= sps[1] ? 1 : -1, sps[0], sps[1]};
+        if (r.best < 0 && r.err[1] == null) r.err[1] = "no kernel set ran";
+        return r;
+    }
+
+    /** Where one learning step's GPU time goes, kernel by kernel. */
+    static String profile(Brain br, int B, int kind) {
+        GpuApi g = null; int t0 = br.t;
+        try {
+            g = new AndroidGpu(); ProfGpu pg = new ProfGpu(g); GpuBrain gb = new GpuBrain(br, pg, B, kind);
+            int n = br.S * br.S; Random rr = new Random(1);
+            float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
+            for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = rr.nextFloat(); ys[b][q] = rr.nextFloat(); }
+            gb.train(xs, as, ys); pg.reset();
+            for (int s = 0; s < 3; s++) gb.train(xs, as, ys);
+            return pg.report(3, 8);
+        } catch (Throwable e) { return "profile failed: " + e.getMessage(); }
+        finally { if (g != null) try { g.release(); } catch (Throwable ignored) { } br.t = t0; }
     }
 
     /** Measures learning speed on this phone for several brain sizes, shows a table, and remembers the faster GPU kernels. */
@@ -521,28 +543,34 @@ public class LearnActivity extends Activity implements SensorEventListener {
         stopBrains(true);
         TextView out = new TextView(this); out.setTextColor(Color.WHITE); out.setTextSize(12); out.setTypeface(android.graphics.Typeface.MONOSPACE); out.setPadding(40, 30, 40, 10);
         out.setText("Measuring… keep the app open (about a minute).");
-        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).setTitle("Speed test").setView(out).setCancelable(false)
+        android.widget.ScrollView osv = new android.widget.ScrollView(this); osv.addView(out);
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).setTitle("Speed test").setView(osv).setCancelable(false)
                 .setPositiveButton("Done", null).create();
         dlg.show(); dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(false);
         final int ri0 = resIdx, wi0 = widthIdx;
         new Thread(() -> {
-            StringBuilder sb = new StringBuilder("samples/s  (tiled · simple GPU kernels · CPU)\n\n");
+            StringBuilder sb = new StringBuilder("views/s  tiled · simple · texture (GPU) · CPU\n\n");
+            final String[] prof = new String[1];
             java.util.LinkedHashSet<String> cfgs = new java.util.LinkedHashSet<>();
             for (int w = 0; w < Brain.WIDTHS.length; w++) cfgs.add(ri0 + "," + w);
             for (int r = 0; r < Brain.RES.length; r++) cfgs.add(r + "," + wi0);
             for (String c : cfgs) {
                 int ri = Integer.parseInt(c.split(",")[0]), wi = Integer.parseInt(c.split(",")[1]), B = Brain.batchFor(ri, wi);
                 Brain br = new Brain(ri, wi, 1, Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1)));
-                double[] k = fasterKernel(br, B);
+                Bench k = bench(br, B);
                 // CPU: one batch, timed
                 int n = br.S * br.S; float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
                 long s0 = System.nanoTime(); br.train(xs, as, ys); double cpu = B / ((System.nanoTime() - s0) / 1e9);
+                if (k.best >= 0) getPreferences(MODE_PRIVATE).edit().putString("kern_r" + ri + "_w" + wi, GpuBrain.KIND_NAMES[k.best]).apply();
+                sb.append(String.format(Locale.US, "%-6s %-5s %4.0f · %4.0f · %4.0f · %4.0f%n", Brain.RES_NAMES[ri], Brain.WIDTH_NAMES[wi], k.sps[0], k.sps[1], k.sps[2], cpu));
+                for (int q = 0; q < 3; q++) if (k.err[q] != null && k.sps[q] == 0) {
+                    String m = k.err[q]; sb.append("   ").append(GpuBrain.KIND_NAMES[q]).append(": ").append(m.length() > 60 ? m.substring(0, 60) + "…" : m).append('\n'); }
+                if (ri == ri0 && wi == wi0 && k.best >= 0) prof[0] = profile(br, B, k.best);
                 br.shutdown();
-                if (k[1] > 0 || k[2] > 0) getPreferences(MODE_PRIVATE).edit().putString("kern_r" + ri + "_w" + wi, k[0] > 0 ? "tiled" : "plain").apply();
-                sb.append(String.format(Locale.US, "%-6s %-6s %6.0f · %6.0f · %5.1f%n", Brain.RES_NAMES[ri], Brain.WIDTH_NAMES[wi], k[1], k[2], cpu));
                 final String txt = sb.toString(); runOnUiThread(() -> out.setText(txt + "\nmeasuring…"));
             }
-            sb.append("\nThe app now uses the faster GPU kernels for each size.");
+            sb.append("\nThe app now uses the fastest GPU kernels for each size.\n");
+            if (prof[0] != null) sb.append("\nWhere the GPU time goes (").append(Brain.RES_NAMES[ri0]).append(" ").append(Brain.WIDTH_NAMES[wi0]).append("):\n").append(prof[0]);
             final String txt = sb.toString();
             runOnUiThread(() -> { out.setText(txt); out.setTextIsSelectable(true); dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(true);
                 dlg.setOnDismissListener(d -> startBrains()); });
@@ -562,13 +590,21 @@ public class LearnActivity extends Activity implements SensorEventListener {
         return rel < 1e-3 ? null : String.format(Locale.US, "self-test mismatch %.1e", rel);
     }
 
-    private void trainLoopBody(final int B, GpuBrain gm, GpuBrain gbl, String engine) {
+    private void trainLoopBody(final int B, GpuBrain gm, GpuBrain unused, String engine) {
         Brain mo = motion, bl = blind;
         Snap prev = snap;
         double eC = prev.eCopy, eB = prev.eBlind, eM = prev.eMotion;
-        long steps = prev.steps, t0 = SystemClock.elapsedRealtime(), s0 = steps, lastViz = 0, lastHist = 0;
+        long steps = prev.steps, t0 = SystemClock.elapsedRealtime(), s0 = steps;
         float[] hC = prev.hCopy, hB = prev.hBlind, hM = prev.hMotion;
         String msg = prev.msg;
+        java.util.concurrent.ExecutorService blindExec = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try { trainSteps(B, gm, engine, mo, bl, prev, eC, eB, eM, steps, t0, s0, hC, hB, hM, msg, blindExec); }
+        finally { blindExec.shutdownNow(); }
+    }
+
+    private void trainSteps(final int B, GpuBrain gm, String engine, Brain mo, Brain bl, Snap prev, double eC, double eB, double eM, long steps, long t0, long s0,
+                            float[] hC, float[] hB, float[] hM, String msg, java.util.concurrent.ExecutorService blindExec) {
+        long lastViz = 0, lastHist = 0;
         while (training) {
             long nowMs = SystemClock.elapsedRealtime();
             // ---- gather a batch of (view, movement, view 0.2 s later)
@@ -595,8 +631,14 @@ public class LearnActivity extends Activity implements SensorEventListener {
             if (got == B) {
                 float lm, lb = (float) eB;
                 boolean useBlind = blindOn;
-                try { lm = gm != null ? gm.train(xs, as, ys) : mo.train(xs, as, ys); if (useBlind) lb = gbl != null ? gbl.train(xs, zs, ys) : bl.train(xs, zs, ys); }
-                catch (RuntimeException e) { return; }   // brain was shut down (size switch / leaving the screen)
+                try {
+                    // with the GPU busy on the main brain, the blind twin learns on the processor at the same time
+                    java.util.concurrent.Future<Float> fb = null;
+                    if (useBlind && gm != null) { final float[][] fx = xs, fz = zs, fy = ys; fb = blindExec.submit(() -> bl.train(fx, fz, fy)); }
+                    lm = gm != null ? gm.train(xs, as, ys) : mo.train(xs, as, ys);
+                    if (useBlind) lb = fb != null ? fb.get() : bl.train(xs, zs, ys);
+                }
+                catch (Exception e) { blindExec.shutdownNow(); return; }   // brain was shut down (size switch / leaving the screen)
                 double lc = 0;
                 for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k]; lc += e * e; }
                 lc /= B * xs[0].length;

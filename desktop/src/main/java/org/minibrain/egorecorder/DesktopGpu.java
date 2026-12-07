@@ -108,12 +108,27 @@ final class DesktopGpu implements GpuApi {
         GL43C.glMemoryBarrier(GL43C.GL_ALL_BARRIER_BITS);
     }
 
+    private final java.util.Map<Integer, Integer> texOf = new java.util.HashMap<>();
+    private int tex(int b) {
+        Integer t = texOf.get(b); if (t != null) return t;
+        int id = GL43C.glGenTextures(); GL43C.glBindTexture(GL43C.GL_TEXTURE_BUFFER, id);
+        GL43C.glTexBuffer(GL43C.GL_TEXTURE_BUFFER, GL43C.GL_R32F, bufs.get(b));
+        texOf.put(b, id); return id;
+    }
+    public void runT(int prog, int[] b, int[] t, int[] u, float[] f, int groups) {
+        int[] ids = new int[t.length]; for (int k = 0; k < t.length; k++) ids[k] = tex(t[k]);   // create first: creating binds to the active unit
+        for (int k = 0; k < t.length; k++) { GL43C.glActiveTexture(GL43C.GL_TEXTURE0 + k); GL43C.glBindTexture(GL43C.GL_TEXTURE_BUFFER, ids[k]); }
+        run(prog, b, u, f, groups);
+    }
+
     public void finish() { GL43C.glFinish(); }
 
     public void release() {
         try {
             for (int p : progs) GL43C.glDeleteProgram(p);
             for (int id : bufs) GL43C.glDeleteBuffers(id);
+            for (int t : texOf.values()) GL43C.glDeleteTextures(t);
+            texOf.clear();
             GL43C.glFinish();
         } catch (Throwable ignored) { }
         progs.clear(); bufs.clear();

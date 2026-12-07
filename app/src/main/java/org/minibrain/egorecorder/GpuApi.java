@@ -11,6 +11,8 @@ interface GpuApi {
     int MAX_GROUPS = 65535;
     /** binds buffers to bindings 0.., sets uniforms u[8] and f[4], dispatches groupsX workgroups (split over y if needed), then a barrier */
     void run(int prog, int[] buffers, int[] u, float[] f, int groupsX);
+    /** like run, but the buffers in tex are bound as buffer textures (units 0..) for texelFetch, the others as storage buffers 0.. */
+    void runT(int prog, int[] storage, int[] tex, int[] u, float[] f, int groupsX);
     void finish();
     void release();
     String renderer();

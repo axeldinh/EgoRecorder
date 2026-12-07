@@ -6,7 +6,9 @@ import android.opengl.EGLContext;
 import android.opengl.EGLDisplay;
 import android.opengl.EGLExt;
 import android.opengl.EGLSurface;
+import android.opengl.GLES30;
 import android.opengl.GLES31;
+import android.opengl.GLES32;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -97,6 +99,22 @@ final class AndroidGpu implements GpuApi {
         GLES31.glMemoryBarrier(GLES31.GL_ALL_BARRIER_BITS);
     }
 
+    private final java.util.Map<Integer, Integer> texOf = new java.util.HashMap<>();
+    /** buffer texture (R32F) viewing storage buffer b, created on first use */
+    private int tex(int b) {
+        Integer t = texOf.get(b); if (t != null) return t;
+        int[] id = new int[1]; GLES31.glGenTextures(1, id, 0);
+        GLES31.glBindTexture(GLES32.GL_TEXTURE_BUFFER, id[0]);
+        GLES32.glTexBuffer(GLES32.GL_TEXTURE_BUFFER, GLES30.GL_R32F, bufs.get(b));
+        texOf.put(b, id[0]); return id[0];
+    }
+
+    public void runT(int prog, int[] b, int[] t, int[] u, float[] f, int groups) {
+        int[] ids = new int[t.length]; for (int k = 0; k < t.length; k++) ids[k] = tex(t[k]);   // create first: creating binds to the active unit
+        for (int k = 0; k < t.length; k++) { GLES31.glActiveTexture(GLES31.GL_TEXTURE0 + k); GLES31.glBindTexture(GLES32.GL_TEXTURE_BUFFER, ids[k]); }
+        run(prog, b, u, f, groups);
+    }
+
     public void finish() { GLES31.glFinish(); }
 
     public void release() {
@@ -104,6 +122,7 @@ final class AndroidGpu implements GpuApi {
             for (int p : progs) GLES31.glDeleteProgram(p);
             int[] ids = new int[bufs.size()]; for (int k = 0; k < ids.length; k++) ids[k] = bufs.get(k);
             if (ids.length > 0) GLES31.glDeleteBuffers(ids.length, ids, 0);
+            for (int t : texOf.values()) GLES31.glDeleteTextures(1, new int[]{t}, 0);
         } catch (Throwable ignored) { }
         EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
         if (surf != null) EGL14.eglDestroySurface(dpy, surf);
