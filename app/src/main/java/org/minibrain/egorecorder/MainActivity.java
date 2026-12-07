@@ -22,7 +22,11 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.AudioTimestamp;
 import android.media.MediaCodec;
+import android.media.MediaRecorder;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
@@ -52,6 +56,7 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
@@ -98,6 +103,12 @@ public class MainActivity extends Activity implements SensorEventListener {
     private int nGyro, nAccel, nFrames, nCap;
     private final Object ioLock = new Object();
 
+    // ---- sound: 48 kHz mono 16-bit WAV, with timestamps on the same boot clock as the camera and motion sensors
+    static final int SR = 48000;
+    private boolean askedMic = false;
+    private AudioRecord audio; private Thread audioThread; private volatile boolean audioOn = false;
+    private volatile float audioLevel = 0; private volatile long audioFrames = 0; private BufferedWriter wAudT; private String audioNote = "off";
+
     // ---------------------------------------------------------------- lifecycle
     @Override
     protected void onCreate(Bundle b) {
@@ -111,7 +122,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.VERTICAL);
         bottom.setGravity(Gravity.CENTER_HORIZONTAL);
-        bottom.setPadding(32, 24, 32, 64);
+        bottom.setPadding(32, 24, 32, 32);
         bottom.setBackgroundColor(0xCC0B110E);
         status = new TextView(this);
         status.setTextColor(0xFFE6F2EA);
@@ -132,7 +143,10 @@ public class MainActivity extends Activity implements SensorEventListener {
         recBtn.setOnClickListener(v -> { if (recording) stopRecording(); else startRecording(); });
         recBtn.setEnabled(false);
         root.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-        setContentView(root);
+        LinearLayout outer = new LinearLayout(this); outer.setOrientation(LinearLayout.VERTICAL);
+        outer.addView(root, new LinearLayout.LayoutParams(-1, 0, 1));
+        outer.addView(Nav.bar(this, 3), new LinearLayout.LayoutParams(-1, -2));
+        setContentView(outer);
 
         camMgr = (CameraManager) getSystemService(CAMERA_SERVICE);
         sensMgr = (SensorManager) getSystemService(SENSOR_SERVICE);
@@ -147,14 +161,15 @@ public class MainActivity extends Activity implements SensorEventListener {
         camThread = new HandlerThread("cam"); camThread.start(); camHandler = new Handler(camThread.getLooper());
         sensThread = new HandlerThread("sens"); sensThread.start(); sensHandler = new Handler(sensThread.getLooper());
         encThread = new HandlerThread("enc"); encThread.start(); encHandler = new Handler(encThread.getLooper());
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
-        } else startWhenReady();
+        boolean cam = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        boolean mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        if (!cam || (!mic && !askedMic)) { askedMic = true; requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1); }
+        else startWhenReady();
     }
 
     @Override
     public void onRequestPermissionsResult(int rc, String[] p, int[] g) {
-        if (g.length > 0 && g[0] == PackageManager.PERMISSION_GRANTED) startWhenReady();
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startWhenReady();
         else status.setText("Camera permission is needed to record.");
     }
 
@@ -320,6 +335,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             if (gyro != null) sensMgr.registerListener(this, gyro, rate, sensHandler);
             if (accel != null) sensMgr.registerListener(this, accel, rate, sensHandler);
             if (rotv != null) sensMgr.registerListener(this, rotv, rate, sensHandler);
+            startAudio();
             recStartElapsed = SystemClock.elapsedRealtimeNanos();
             recording = true;
             startSession(encSurface);
@@ -338,6 +354,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         status.setText("Finishing…");
         try { if (session != null) session.stopRepeating(); } catch (Exception ignored) { }
         sensMgr.unregisterListener(this);
+        stopAudio();
         try { encoder.signalEndOfInputStream(); } catch (Exception e) { finishRecording(); }
     }
 
@@ -361,6 +378,57 @@ public class MainActivity extends Activity implements SensorEventListener {
             recBtn.setEnabled(true);
             status.setText(saved);
         });
+    }
+
+    // ---------------------------------------------------------------- sound
+    private void startAudio() {
+        audioFrames = 0; audioLevel = 0;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { audioNote = "off (microphone permission not given)"; return; }
+        try {
+            int min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            audio = new AudioRecord(MediaRecorder.AudioSource.CAMCORDER, SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min * 2, SR / 2));
+            if (audio.getState() != AudioRecord.STATE_INITIALIZED) { audio.release(); audio = null; audioNote = "off (microphone unavailable)"; return; }
+            synchronized (ioLock) { wAudT = open("audio_timestamps.csv", "sample_index,t_ns"); }
+            final File wav = new File(sessionDir, "audio.wav");
+            audio.startRecording(); audioOn = true; audioNote = "on";
+            audioThread = new Thread(() -> {
+                try (RandomAccessFile f = new RandomAccessFile(wav, "rw")) {
+                    f.write(new byte[44]);
+                    short[] buf = new short[SR / 50]; byte[] bb = new byte[buf.length * 2];
+                    AudioTimestamp ts = new AudioTimestamp(); long lastTs = -SR;
+                    while (audioOn) {
+                        int n = audio.read(buf, 0, buf.length);
+                        if (n <= 0) { if (!audioOn) break; continue; }
+                        double sq = 0;
+                        for (int k = 0; k < n; k++) { short v = buf[k]; bb[2 * k] = (byte) v; bb[2 * k + 1] = (byte) (v >> 8); sq += (double) v * v; }
+                        f.write(bb, 0, 2 * n); audioFrames += n;
+                        audioLevel = (float) (Math.sqrt(sq / n) / 32768.0);
+                        if (audioFrames - lastTs >= SR / 4 && audio.getTimestamp(ts, AudioTimestamp.TIMEBASE_BOOTTIME) == AudioRecord.SUCCESS) {
+                            line(wAudT, ts.framePosition + "," + ts.nanoTime); lastTs = audioFrames;
+                        }
+                    }
+                    f.seek(0); f.write(wavHeader(audioFrames * 2));
+                } catch (IOException e) { audioNote = "error: " + e.getMessage(); }
+            }, "audio");
+            audioThread.start();
+        } catch (Exception e) { audioNote = "off (" + e.getMessage() + ")"; if (audio != null) { audio.release(); audio = null; } }
+    }
+
+    private void stopAudio() {
+        if (audio == null) return;
+        audioOn = false;
+        try { audio.stop(); } catch (Exception ignored) { }
+        try { audioThread.join(2000); } catch (InterruptedException ignored) { }
+        audio.release(); audio = null;
+        synchronized (ioLock) { closeQ(wAudT); wAudT = null; }
+    }
+
+    static byte[] wavHeader(long dataBytes) {
+        ByteBuffer h = ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        h.put("RIFF".getBytes()).putInt((int) (36 + dataBytes)).put("WAVE".getBytes()).put("fmt ".getBytes()).putInt(16)
+         .putShort((short) 1).putShort((short) 1).putInt(SR).putInt(SR * 2).putShort((short) 2).putShort((short) 16)
+         .put("data".getBytes()).putInt((int) dataBytes);
+        return h.array();
     }
 
     // ---------------------------------------------------------------- sensors
@@ -433,6 +501,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             w.write("  \"active_array\": " + (active == null ? "null" : "[" + active.width() + "," + active.height() + "]") + ",\n");
             w.write("  \"gyro\": \"" + (gyro == null ? "none" : gyro.getName() + " / " + gyro.getVendor()) + "\",\n");
             w.write("  \"accel\": \"" + (accel == null ? "none" : accel.getName() + " / " + accel.getVendor()) + "\",\n");
+            w.write("  \"audio\": {\"recorded\": \"" + audioNote + "\", \"file\": \"audio.wav\", \"sample_rate\": " + SR + ", \"channels\": 1, \"bits\": 16, \"samples\": " + audioFrames + ", \"timestamps\": \"audio_timestamps.csv maps a sample index to t_ns on the boot clock (same clock as the sensors)\"},\n");
             w.write("  \"counts\": {\"video_frames\": " + nFrames + ", \"camera_frames\": " + nCap + ", \"gyro\": " + nGyro + ", \"accel\": " + nAccel + "},\n");
             w.write("  \"notes\": \"t_ns columns share one clock. video_frames.csv maps each frame of video.mp4 (in order) to its camera sensor timestamp. Axes: Android device coordinates (x right, y up, z out of screen, portrait).\"\n");
             w.write("}\n");
@@ -466,23 +535,26 @@ public class MainActivity extends Activity implements SensorEventListener {
         File[] files = sessionDir.listFiles();
         if (files != null) for (File f : files) f.delete();
         sessionDir.delete();
-        return String.format(Locale.US, "Saved Download/EgoRecorder/%s (%.1f MB)\n%d frames · %d gyro · %d accel samples\nReady for the next recording.",
-                zipName, bytes / 1e6, nFrames, nGyro, nAccel);
+        return String.format(Locale.US, "Saved Download/EgoRecorder/%s (%.1f MB)\n%d frames · %d gyro · %d accel samples · %.1f s of sound\nReady for the next recording.",
+                zipName, bytes / 1e6, nFrames, nGyro, nAccel, audioFrames / (double) SR);
     }
 
     // ---------------------------------------------------------------- UI
     private void showIdle() {
         status.setText(String.format(Locale.US,
-                "Camera %s · %dx%d @ %d fps · stabilization off\nClock: %s\nHold the phone upright and move naturally.",
+                "Camera %s · %dx%d @ %d fps · stabilization off · sound %s\nClock: %s\nHold the phone upright and move naturally.",
                 camId, videoSize.getWidth(), videoSize.getHeight(), FPS,
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ? "on" : "off (no microphone permission)",
                 realtimeClock ? "camera and motion sensors share one clock ✓" : "camera clock NOT guaranteed in sync ⚠"));
     }
 
     private void tick() {
         if (!recording) return;
         double s = (SystemClock.elapsedRealtimeNanos() - recStartElapsed) / 1e9;
-        status.setText(String.format(Locale.US, "Recording %d:%02d\nvideo %d frames (%.0f fps) · gyro %.0f Hz · accel %.0f Hz\n%s",
-                (int) s / 60, (int) s % 60, nFrames, nFrames / Math.max(s, 0.01), nGyro / Math.max(s, 0.01), nAccel / Math.max(s, 0.01),
+        int bars = (int) Math.min(10, Math.max(0, 10 + 20 * Math.log10(audioLevel + 1e-6) / 6));   // −60 dB … 0 dB
+        String meter = audio == null ? "sound " + audioNote : "sound " + "▮▮▮▮▮▮▮▮▮▮".substring(0, bars) + "▯▯▯▯▯▯▯▯▯▯".substring(bars);
+        status.setText(String.format(Locale.US, "Recording %d:%02d\nvideo %d frames (%.0f fps) · gyro %.0f Hz · accel %.0f Hz\n%s\n%s",
+                (int) s / 60, (int) s % 60, nFrames, nFrames / Math.max(s, 0.01), nGyro / Math.max(s, 0.01), nAccel / Math.max(s, 0.01), meter,
                 realtimeClock ? "Clock synced ✓" : "Clock sync not guaranteed ⚠"));
         status.postDelayed(this::tick, 500);
     }

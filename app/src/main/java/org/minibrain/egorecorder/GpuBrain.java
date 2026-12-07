@@ -14,11 +14,14 @@ final class GpuBrain {
     final int bP, bG, bM, bV, bX, bY, bA, bOut, bDOut, bLoss, bF, bB1, bDB1, bDF, bQ;
     final int[] bEnc, bDec, bUps, bDEnc, bDDec, bDU;
     final float[] lossTmp; float lastLoss = 0; int sinceLoss = LOSS_EVERY;
+    /** tiled = the shared-memory kernels (faster); false = the simpler per-pixel kernels (fallback) */
+    final boolean tiled;
 
-    GpuBrain(Brain br, GpuApi gl, int batch) {
-        this.br = br; this.gl = gl; this.B = batch;
-        pConvF = gl.program(GpuShaders.CONV_FWD4); pConvBD = gl.program(GpuShaders.CONV_BWD_DATA4);
-        pPart = gl.program(GpuShaders.CONV_BWD_W_PART); pReduce = gl.program(GpuShaders.CONV_BWD_W_REDUCE);
+    GpuBrain(Brain br, GpuApi gl, int batch) { this(br, gl, batch, true); }
+    GpuBrain(Brain br, GpuApi gl, int batch, boolean tiled) {
+        this.br = br; this.gl = gl; this.B = batch; this.tiled = tiled;
+        pConvF = gl.program(tiled ? GpuShaders.CONV_FWD_T : GpuShaders.CONV_FWD4); pConvBD = gl.program(tiled ? GpuShaders.CONV_BWD_DATA_T : GpuShaders.CONV_BWD_DATA4);
+        pPart = gl.program(tiled ? GpuShaders.CONV_BWD_W_T : GpuShaders.CONV_BWD_W_PART); pReduce = gl.program(tiled ? GpuShaders.CONV_BWD_W_T_REDUCE : GpuShaders.CONV_BWD_W_REDUCE);
         pRelu = gl.program(GpuShaders.RELU); pReluB = gl.program(GpuShaders.RELU_BACK); pAdd = gl.program(GpuShaders.ADD); pZero = gl.program(GpuShaders.ZERO);
         pUp = gl.program(GpuShaders.UP); pUpB = gl.program(GpuShaders.UP_BACK); pFilm = gl.program(GpuShaders.FILM_FWD);
         pFilmDe = gl.program(GpuShaders.FILM_BWD_DE); pFilmP = gl.program(GpuShaders.FILM_BWD_P);
@@ -38,7 +41,8 @@ final class GpuBrain {
         bF = gl.buffer(szc); bB1 = gl.buffer(szc); bDB1 = gl.buffer(szc); bDF = gl.buffer(szc);
         // scratch for the two-stage weight-gradient reduction
         int q = 1;
-        for (Brain.Conv c : br.convs()) { int H = inputSide(c); int Ho = H / c.st; q = Math.max(q, c.co * c.ci * chunks(c, B * Ho * Ho) * 10); }
+        for (Brain.Conv c : br.convs()) { int H = inputSide(c); int Ho = H / c.st;
+            q = Math.max(q, tiled ? blocks(c) * chunksT(c, B * (Ho / 8) * (Ho / 8)) * 320 : c.co * c.ci * chunks(c, B * Ho * Ho) * 10); }
         bQ = gl.buffer(q);
         lossTmp = new float[B];
     }
@@ -55,14 +59,27 @@ final class GpuBrain {
         return Math.max(1, Math.min(want, (N + 255) / 256));
     }
     static int groups(int n) { return (n + 63) / 64; }
+    /** tiled weight-gradient: channel blocks (8 out × 4 in), and how many runs of tiles to split the work into */
+    private static int blocks(Brain.Conv c) { return ((c.co + 7) / 8) * ((c.ci + 3) / 4); }
+    private static int chunksT(Brain.Conv c, int tiles) { return Math.max(1, Math.min(tiles, (512 + blocks(c) - 1) / blocks(c))); }
 
     private void conv(Brain.Conv c, int in, int H, int out, int Bc) {
-        int Ho = H / c.st, n = Bc * ((c.co + 3) / 4) * Ho * Ho;
+        int Ho = H / c.st;
+        if (tiled) { int nt = Ho / 8; gl.run(pConvF, new int[]{bP, in, out}, new int[]{Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, null, Bc * ((c.co + 7) / 8) * nt * nt); return; }
+        int n = Bc * ((c.co + 3) / 4) * Ho * Ho;
         gl.run(pConvF, new int[]{bP, in, out}, new int[]{Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, null, groups(n));
     }
     /** weight grads into G (two stages); data grads into din (skipped if din < 0) */
     private void convBack(Brain.Conv c, int in, int H, int dout, int din) {
-        int Ho = H / c.st, N = B * Ho * Ho, ch = chunks(c, N), per = (N + ch - 1) / ch;
+        int Ho = H / c.st;
+        if (tiled) {
+            int nt = Ho / 8, ch = chunksT(c, B * nt * nt);
+            gl.run(pPart, new int[]{dout, in, bQ}, new int[]{B, c.ci, c.co, c.st, H, ch, 0, Ho}, null, blocks(c) * ch);
+            gl.run(pReduce, new int[]{bQ, bG}, new int[]{c.co, c.ci, ch, c.off, c.bOff, 0, 0, 0}, null, groups(c.co * c.ci * 10));
+            if (din >= 0) { int ni = H / 8; gl.run(pConvBD, new int[]{bP, dout, din}, new int[]{B, c.ci, c.co, c.st, H, c.off, Ho, 0}, null, B * ((c.ci + 7) / 8) * ni * ni); }
+            return;
+        }
+        int N = B * Ho * Ho, ch = chunks(c, N), per = (N + ch - 1) / ch;
         gl.run(pPart, new int[]{dout, in, bQ}, new int[]{B, c.ci, c.co, c.st, H, ch, per, Ho}, null, c.co * c.ci * ch);
         gl.run(pReduce, new int[]{bQ, bG}, new int[]{c.co, c.ci, ch, c.off, c.bOff, 0, 0, 0}, null, groups(c.co * c.ci * 10));
         if (din >= 0) gl.run(pConvBD, new int[]{bP, dout, din}, new int[]{B, c.ci, c.co, c.st, H, c.off, Ho, 0}, null, groups(B * ((c.ci + 3) / 4) * H * H));

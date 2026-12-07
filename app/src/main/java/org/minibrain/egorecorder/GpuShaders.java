@@ -183,4 +183,94 @@ final class GpuShaders {
         "void main(){ int id=int(gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u+gl_GlobalInvocationID.x); if(id>=u[0]) return; float g=G[id]*f[3];\n" +
         " float m=0.9*M[id]+0.1*g, v=0.999*V[id]+0.001*g*g; M[id]=m; V[id]=v;\n" +
         " P[id]-=f[0]*(m/f[1])/(sqrt(v/f[2])+1e-8); }\n";
+
+    // ------------------------------------------------------------------ tiled kernels (shared memory)
+    // Each workgroup handles an 8×8 tile of pixels. The input patch and the weights it needs are loaded
+    // once into fast on-chip shared memory and reused by all 64 threads, instead of every thread re-reading
+    // them from main memory. No early returns before barrier(): idle groups just skip their loads and stores.
+
+    /** Forward: an 8×8 output tile × 8 output channels per workgroup (thread = pixel, 8 channels each).
+     *  groups: B·ceil(co/8)·(Ho/8)².  u: B ci co st H off bOff Ho ; 0 P, 1 in, 2 out */
+    static final String CONV_FWD_T = HEAD + "layout(local_size_x=64) in;\n" +
+        "layout(std430,binding=0) readonly buffer BP{float P[];};\n" +
+        "layout(std430,binding=1) readonly buffer BI{float X[];};\n" +
+        "layout(std430,binding=2) writeonly buffer BO{float Y[];};\n" +
+        "shared float sx[1296]; shared float sw[288];\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],bOff=u[6],Ho=u[7];\n" +
+        " int nt=Ho/8, cq=(co+7)/8; int g=" + WID + "; bool live=g<B*cq*nt*nt; int gg=live?g:0;\n" +
+        " int tx=gg%nt, ty=(gg/nt)%nt, q=(gg/(nt*nt))%cq, b=gg/(nt*nt*cq); int o0=q*8, n=min(8,co-o0);\n" +
+        " int t=int(gl_LocalInvocationID.x), lx=t%8, ly=t/8; int E=8*st+2, EE=E*E, iy0=ty*8*st-1, ix0=tx*8*st-1;\n" +
+        " float s[8]; for(int j=0;j<8;j++) s[j]=(live&&j<n)?P[bOff+o0+j]:0.0;\n" +
+        " for(int i0=0;i0<ci;i0+=4){ int ni=min(4,ci-i0);\n" +
+        "  for(int k=t;k<4*EE;k+=64){ int c=k/EE, r=k%EE, iy=iy0+r/E, ix=ix0+r%E; float v=0.0;\n" +
+        "   if(live&&c<ni&&iy>=0&&iy<H&&ix>=0&&ix<H) v=X[((b*ci+i0+c)*H+iy)*H+ix]; sx[k]=v; }\n" +
+        "  for(int k=t;k<288;k+=64){ int j=k/36, r=k%36, c=r/9; float w=0.0; if(live&&j<n&&c<ni) w=P[off+((o0+j)*ci+i0+c)*9+r%9]; sw[k]=w; }\n" +
+        "  barrier();\n" +
+        "  for(int c=0;c<ni;c++){ int a=c*EE+(ly*st)*E+lx*st;\n" +
+        "   float v0=sx[a],v1=sx[a+1],v2=sx[a+2],v3=sx[a+E],v4=sx[a+E+1],v5=sx[a+E+2],v6=sx[a+2*E],v7=sx[a+2*E+1],v8=sx[a+2*E+2];\n" +
+        "   for(int j=0;j<8;j++){ int w=(j*4+c)*9; s[j]+=sw[w]*v0+sw[w+1]*v1+sw[w+2]*v2+sw[w+3]*v3+sw[w+4]*v4+sw[w+5]*v5+sw[w+6]*v6+sw[w+7]*v7+sw[w+8]*v8; } }\n" +
+        "  barrier(); }\n" +
+        " if(live){ int y=ty*8+ly, x=tx*8+lx; for(int j=0;j<8;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=s[j]; } }\n";
+
+    /** Data gradient: an 8×8 tile of din × 8 input channels per workgroup.
+     *  groups: B·ceil(ci/8)·(H/8)².  u: B ci co st H off Ho ; 0 P, 1 dout, 2 din */
+    static final String CONV_BWD_DATA_T = HEAD + "layout(local_size_x=64) in;\n" +
+        "layout(std430,binding=0) readonly buffer BP{float P[];};\n" +
+        "layout(std430,binding=1) readonly buffer BD{float D[];};\n" +
+        "layout(std430,binding=2) writeonly buffer BO{float O[];};\n" +
+        "shared float sd[400]; shared float sw[288];\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],Ho=u[6];\n" +
+        " int nt=H/8, iq=(ci+7)/8; int g=" + WID + "; bool live=g<B*iq*nt*nt; int gg=live?g:0;\n" +
+        " int tx=gg%nt, ty=(gg/nt)%nt, q=(gg/(nt*nt))%iq, b=gg/(nt*nt*iq); int i0=q*8, ni=min(8,ci-i0);\n" +
+        " int t=int(gl_LocalInvocationID.x), lx=t%8, ly=t/8; int E=st==1?10:6, EE=E*E, ry0=st==1?ty*8-1:ty*4-1, rx0=st==1?tx*8-1:tx*4-1;\n" +
+        " float s[8]; for(int j=0;j<8;j++) s[j]=0.0;\n" +
+        " for(int o0=0;o0<co;o0+=4){ int no=min(4,co-o0);\n" +
+        "  for(int k=t;k<4*EE;k+=64){ int c=k/EE, r=k%EE, dy=ry0+r/E, dx=rx0+r%E; float v=0.0;\n" +
+        "   if(live&&c<no&&dy>=0&&dy<Ho&&dx>=0&&dx<Ho) v=D[((b*co+o0+c)*Ho+dy)*Ho+dx]; sd[k]=v; }\n" +
+        "  for(int k=t;k<288;k+=64){ int j=k/36, r=k%36, c=r/9; float w=0.0; if(live&&j<ni&&c<no) w=P[off+((o0+c)*ci+i0+j)*9+r%9]; sw[k]=w; }\n" +
+        "  barrier();\n" +
+        "  for(int c=0;c<no;c++) for(int ky=0;ky<3;ky++) for(int kx=0;kx<3;kx++){ float dv;\n" +
+        "   if(st==1) dv=sd[c*EE+(ly+2-ky)*E+(lx+2-kx)];\n" +
+        "   else { int ay=ly+1-ky, ax=lx+1-kx; if(ay<0||ax<0||(ay&1)!=0||(ax&1)!=0) continue; dv=sd[c*EE+(ay/2+1)*E+(ax/2+1)]; }\n" +
+        "   int w=c*9+ky*3+kx; for(int j=0;j<8;j++) s[j]+=sw[j*36+w]*dv; }\n" +
+        "  barrier(); }\n" +
+        " if(live){ int y=ty*8+ly, x=tx*8+lx; for(int j=0;j<8;j++) if(j<ni) O[((b*ci+i0+j)*H+y)*H+x]=s[j]; } }\n";
+
+    /** Weight gradient, stage 1: a workgroup owns 8 output × 4 input channels and a run of (sample, 8×8 tile) pairs;
+     *  thread = (o, i, half of the tile's pixels) and sums all 9 taps (+ bias). Writes 32×10 partial sums.
+     *  groups: ceil(co/8)·ceil(ci/4)·chunks.  u: B ci co st H chunks - Ho ; 0 dout, 1 in, 2 partial */
+    static final String CONV_BWD_W_T = HEAD + "layout(local_size_x=64) in;\n" +
+        "layout(std430,binding=0) readonly buffer BD{float D[];};\n" +
+        "layout(std430,binding=1) readonly buffer BI{float X[];};\n" +
+        "layout(std430,binding=2) writeonly buffer BQ{float Q[];};\n" +
+        "shared float sd[512]; shared float sx[1296]; shared float red[320];\n" +
+        "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],chunks=u[5],Ho=u[7];\n" +
+        " int nt=Ho/8, T=B*nt*nt, oq=(co+7)/8, iq=(ci+3)/4, per=(T+chunks-1)/chunks;\n" +
+        " int g=" + WID + "; bool live=g<oq*iq*chunks; int gg=live?g:0;\n" +
+        " int ch=gg%chunks, rr=gg/chunks, o0=(rr/iq)*8, i0=(rr%iq)*4, no=min(8,co-o0), ni=min(4,ci-i0);\n" +
+        " int t=int(gl_LocalInvocationID.x), cb=t%32, j=cb/4, c=cb%4, half_=t/32; int E=8*st+2, EE=E*E;\n" +
+        " float s[10]; for(int k=0;k<10;k++) s[k]=0.0;\n" +
+        " int p0=ch*per, p1=min(T,p0+per);\n" +
+        " for(int tt=p0;tt<p1;tt++){ int tx=tt%nt, ty=(tt/nt)%nt, b=tt/(nt*nt), iy0=ty*8*st-1, ix0=tx*8*st-1;\n" +
+        "  for(int k=t;k<512;k+=64){ int jj=k/64, pp=k%64; float v=0.0; if(live&&jj<no) v=D[((b*co+o0+jj)*Ho+ty*8+pp/8)*Ho+tx*8+pp%8]; sd[k]=v; }\n" +
+        "  for(int k=t;k<4*EE;k+=64){ int cc=k/EE, r=k%EE, iy=iy0+r/E, ix=ix0+r%E; float v=0.0;\n" +
+        "   if(live&&cc<ni&&iy>=0&&iy<H&&ix>=0&&ix<H) v=X[((b*ci+i0+cc)*H+iy)*H+ix]; sx[k]=v; }\n" +
+        "  barrier();\n" +
+        "  for(int q=half_*32;q<half_*32+32;q++){ float d=sd[j*64+q]; int a=c*EE+((q/8)*st)*E+(q%8)*st;\n" +
+        "   s[0]+=d*sx[a]; s[1]+=d*sx[a+1]; s[2]+=d*sx[a+2]; s[3]+=d*sx[a+E]; s[4]+=d*sx[a+E+1]; s[5]+=d*sx[a+E+2];\n" +
+        "   s[6]+=d*sx[a+2*E]; s[7]+=d*sx[a+2*E+1]; s[8]+=d*sx[a+2*E+2]; s[9]+=d; }\n" +
+        "  barrier(); }\n" +
+        " if(half_==1) for(int k=0;k<10;k++) red[cb*10+k]=s[k];\n" +
+        " barrier();\n" +
+        " if(half_==0&&live) for(int k=0;k<10;k++) Q[(g*32+cb)*10+k]=s[k]+red[cb*10+k]; }\n";
+
+    /** Weight gradient, stage 2 for CONV_BWD_W_T.   u: co ci chunks off bOff ; 0 partial, 1 G */
+    static final String CONV_BWD_W_T_REDUCE = HEAD + "layout(local_size_x=64) in;\n" +
+        "layout(std430,binding=0) readonly buffer BQ{float Q[];};\n" +
+        "layout(std430,binding=1) buffer BG{float G[];};\n" +
+        "void main(){ int co=u[0],ci=u[1],chunks=u[2],off=u[3],bOff=u[4]; int id=" + GID + "; if(id>=co*ci*10) return;\n" +
+        " int k=id%10, oi=id/10, o=oi/ci, i=oi%ci; if(k==9 && i!=0) return;\n" +
+        " int iq=(ci+3)/4, rr=(o/8)*iq+i/4, cb=(o%8)*4+i%4;\n" +
+        " float s=0.0; for(int c=0;c<chunks;c++) s+=Q[((rr*chunks+c)*32+cb)*10+k];\n" +
+        " if(k==9) G[bOff+o]+=s; else G[off+oi*9+k]+=s; }\n";
 }

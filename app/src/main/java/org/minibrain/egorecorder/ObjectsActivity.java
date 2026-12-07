@@ -103,8 +103,7 @@ public class ObjectsActivity extends Activity {
 
         LinearLayout top = new LinearLayout(this); top.setPadding(16, 12, 16, 8);
         for (int i = 0; i < 2; i++) { final int ri = i; Button bt = pill(WorldBrain.RES_NAMES[i]); bt.setOnClickListener(v -> switchRes(ri)); resBtns[i] = bt; top.addView(bt, new LinearLayout.LayoutParams(0, 110, 1)); }
-        Button lr = pill("Learn screen"); lr.setOnClickListener(v -> finish()); top.addView(lr, new LinearLayout.LayoutParams(0, 110, 1.3f));
-        Button rec = pill("Recorder"); rec.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class))); top.addView(rec, new LinearLayout.LayoutParams(0, 110, 1.1f));
+        root.addView(Nav.header(this, "Objects", "Hold to teach an object while moving around it; it then recognises it from new angles"));
         root.addView(top, new LinearLayout.LayoutParams(-1, -2));
 
         int w = getResources().getDisplayMetrics().widthPixels;
@@ -133,6 +132,7 @@ public class ObjectsActivity extends Activity {
         bottom.addView(regionsBtn, new LinearLayout.LayoutParams(0, 150, 1));
         bottom.addView(learnBtn, new LinearLayout.LayoutParams(0, 150, 1));
         root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(Nav.bar(this, 1), new LinearLayout.LayoutParams(-1, -2));
         setContentView(root);
 
         camMgr = (CameraManager) getSystemService(CAMERA_SERVICE);

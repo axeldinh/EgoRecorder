@@ -25,10 +25,27 @@ import java.util.concurrent.Future;
  */
 public final class Brain {
     public static final int A = 6;
-    public static final int[] RES = {32, 64, 128};
-    public static final String[] RES_NAMES = {"32 px", "64 px", "128 px"};
-    public static final int[][] WIDTHS = {{8, 16}, {16, 32}, {24, 48}};
-    public static final String[] WIDTH_NAMES = {"Small", "Medium", "Large"};
+    public static final int[] RES = {32, 64, 128, 256};
+    public static final String[] RES_NAMES = {"32 px", "64 px", "128 px", "256 px"};
+    public static final int[][] WIDTHS = {{8, 16}, {16, 32}, {24, 48}, {32, 64}, {48, 96}};
+    public static final String[] WIDTH_NAMES = {"Small", "Medium", "Large", "Huge", "Giant"};
+
+    /** Number of learnable numbers in a brain of this size (same layout as the constructor). */
+    public static long paramsFor(int resIdx, int widthIdx) {
+        int S = RES[resIdx], c1 = WIDTHS[widthIdx][0], c2 = WIDTHS[widthIdx][1], L = 0; for (int s = S; s > 8; s /= 2) L++;
+        long n = conv(1, c1) + 2 * conv(c2, c2) + conv(c1, 1) + 2L * (c2 * A + c2);
+        for (int k = 1; k <= L; k++) n += conv(k == 1 ? c1 : c2, c2) + conv(c2, k == 1 ? c1 : c2);
+        return n;
+    }
+    private static long conv(int ci, int co) { return (long) co * ci * 9 + co; }
+
+    /** Batch size that keeps the GPU's activation memory around 256 MB however big the brain gets. */
+    public static int batchFor(int resIdx, int widthIdx) {
+        int S = RES[resIdx]; long per = 0; int c1 = WIDTHS[widthIdx][0], c2 = WIDTHS[widthIdx][1];
+        for (int s = S, k = 0; s >= 8; s /= 2, k++) per += (long) (k == 0 ? c1 : c2) * s * s * (k == 0 ? 4 : 6);   // enc, dec, grads, upsampled copies
+        per *= 4; per += (long) S * S * 4 * 5;
+        return (int) Math.max(2, Math.min(12, 256L * 1024 * 1024 / per));
+    }
 
     public final int S, C1, C2, L, resIdx, widthIdx;
     final float[] P, m, v;

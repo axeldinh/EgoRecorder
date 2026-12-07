@@ -41,6 +41,7 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -61,14 +62,15 @@ import java.util.Random;
  */
 public class LearnActivity extends Activity implements SensorEventListener {
     static final int K = 6;              // horizon in frames (≈0.2 s at 30 fps)
-    static final int MAXF = 1800;        // remembered frames (≈60 s)
+    /** remembered frames: ≈60 s, or ≈30 s at 256 px to keep memory in check */
+    static int maxFrames(int res) { return res >= 256 ? 900 : 1800; }
+    private volatile int MAXF = 1800;
     static final int MAXI = 1 << 16;     // remembered IMU samples
 
     // ---- UI
     private TextureView preview;
     private Dash dash;
-    private Button[] resBtns = new Button[3], widthBtns = new Button[3];
-    private Button pauseBtn, blindBtn;
+    private Button pauseBtn;
 
     // ---- camera
     private CameraManager camMgr;
@@ -97,7 +99,6 @@ public class LearnActivity extends Activity implements SensorEventListener {
     // ---- brains & training
     private volatile int resIdx = 0, widthIdx = 1;
     private volatile boolean blindOn = true, useGpu = true;
-    private Button gpuBtn;
     private Brain motion, blind;
     private Thread trainer;
     private volatile boolean training = false, paused = false;
@@ -106,7 +107,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     // shared with the dashboard (written by the trainer thread)
     static final class Snap {
         float[] now, imagined, surprise, filters; int[] moving; int S, C1;
-        long steps; double sps; long frames; int res, width; boolean blindOn = true;
+        long steps; double sps; long frames; int batch = 1; int res, width; boolean blindOn = true;
         float[] hCopy = new float[0], hBlind = new float[0], hMotion = new float[0];
         double eCopy, eBlind, eMotion; String engine = ""; String msg = "Point the camera around and move. Learning starts after a few seconds.";
     }
@@ -118,34 +119,20 @@ public class LearnActivity extends Activity implements SensorEventListener {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF0B110E);
+        root.setBackgroundColor(Nav.BG);
 
         LinearLayout top = new LinearLayout(this);
-        top.setPadding(16, 12, 16, 4);
-        for (int i = 0; i < 3; i++) {
-            final int ri = i;
-            Button bt = pill(Brain.RES_NAMES[i]);
-            bt.setOnClickListener(v -> switchConfig(ri, widthIdx));
-            resBtns[i] = bt;
-            top.addView(bt, new LinearLayout.LayoutParams(0, 110, 1));
-        }
-        Button objs = pill("Objects");
-        objs.setOnClickListener(v -> startActivity(new Intent(this, ObjectsActivity.class)));
-        top.addView(objs, new LinearLayout.LayoutParams(0, 110, 1.1f));
+        top.setPadding(16, 14, 16, 8); top.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        LinearLayout head = Nav.header(this, "Learn", "Predicts what the camera sees 0.2 s ahead");
+        head.setPadding(12, 0, 0, 0);
+        top.addView(head, new LinearLayout.LayoutParams(0, -2, 1));
+        sizeBtn = Nav.pill(this, "", false); sizeBtn.setOnClickListener(v -> showSettings());
+        top.addView(sizeBtn, new LinearLayout.LayoutParams(-2, 110));
+        pauseBtn = Nav.pill(this, "Pause", false);
+        pauseBtn.setOnClickListener(v -> { paused = !paused; pauseBtn.setText(paused ? "Resume" : "Pause"); Nav.style(pauseBtn, paused); });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, 110); lp.leftMargin = 12;
+        top.addView(pauseBtn, lp);
         root.addView(top, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout top2 = new LinearLayout(this);
-        top2.setPadding(16, 4, 16, 8);
-        for (int i = 0; i < 3; i++) {
-            final int wi = i;
-            Button bt = pill(Brain.WIDTH_NAMES[i] + " brain");
-            bt.setOnClickListener(v -> switchConfig(resIdx, wi));
-            widthBtns[i] = bt;
-            top2.addView(bt, new LinearLayout.LayoutParams(0, 110, 1));
-        }
-        Button rec = pill("Recorder");
-        rec.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class)));
-        top2.addView(rec, new LinearLayout.LayoutParams(0, 110, 1.1f));
-        root.addView(top2, new LinearLayout.LayoutParams(-1, -2));
 
         FrameLayout pv = new FrameLayout(this);
         preview = new TextureView(this);
@@ -155,55 +142,71 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
         dash = new Dash(this);
         root.addView(dash, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        LinearLayout bottom = new LinearLayout(this);
-        bottom.setPadding(16, 8, 16, 24);
-        pauseBtn = pill("Pause learning");
-        pauseBtn.setOnClickListener(v -> { paused = !paused; pauseBtn.setText(paused ? "Resume learning" : "Pause learning"); });
-        Button reset = pill("New brain");
-        reset.setOnClickListener(v -> resetBrain());
-        blindBtn = pill("Blind: on");
-        blindBtn.setOnClickListener(v -> { blindOn = !blindOn; blindBtn.setText(blindOn ? "Blind: on" : "Blind: off");
-            getPreferences(MODE_PRIVATE).edit().putBoolean("blind", blindOn).apply(); });
-        bottom.addView(pauseBtn, new LinearLayout.LayoutParams(0, 130, 1));
-        bottom.addView(blindBtn, new LinearLayout.LayoutParams(0, 130, 1.3f));
-        bottom.addView(reset, new LinearLayout.LayoutParams(0, 130, 1));
-        gpuBtn = pill("GPU: on");
-        gpuBtn.setOnClickListener(v -> { useGpu = !useGpu; gpuBtn.setText(useGpu ? "GPU: on" : "GPU: off");
-            getPreferences(MODE_PRIVATE).edit().putBoolean("gpu", useGpu).apply(); stopBrains(true); startBrains(); });
-        bottom.addView(gpuBtn, new LinearLayout.LayoutParams(0, 130, 0.9f));
-        root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(Nav.bar(this, 0), new LinearLayout.LayoutParams(-1, -2));
         setContentView(root);
 
         camMgr = (CameraManager) getSystemService(CAMERA_SERVICE);
         sensMgr = (SensorManager) getSystemService(SENSOR_SERVICE);
-        resIdx = getPreferences(MODE_PRIVATE).getInt("res", 0);
-        widthIdx = getPreferences(MODE_PRIVATE).getInt("width", 1);
+        resIdx = Math.min(Brain.RES.length - 1, getPreferences(MODE_PRIVATE).getInt("res", 0));
+        widthIdx = Math.min(Brain.WIDTHS.length - 1, getPreferences(MODE_PRIVATE).getInt("width", 1));
         blindOn = getPreferences(MODE_PRIVATE).getBoolean("blind", true);
         useGpu = getPreferences(MODE_PRIVATE).getBoolean("gpu", true);
-        gpuBtn.setText(useGpu ? "GPU: on" : "GPU: off");
-        blindBtn.setText(blindOn ? "Blind: on" : "Blind: off");
         markSize();
     }
 
-    private Button pill(String text) {
-        Button bt = new Button(this);
-        bt.setText(text); bt.setAllCaps(false); bt.setTextSize(14); bt.setTextColor(Color.WHITE);
-        GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60); g.setColor(0xFF22302A);
-        bt.setBackground(g);
-        return bt;
-    }
+    private Button sizeBtn;
+    private android.app.AlertDialog settings;
 
-    private void markSize() {
-        for (int i = 0; i < 3; i++) {
-            for (int row = 0; row < 2; row++) {
-                Button bt = row == 0 ? resBtns[i] : widthBtns[i]; boolean on = i == (row == 0 ? resIdx : widthIdx);
-                GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60);
-                g.setColor(on ? 0xFF3BE37F : 0xFF22302A);
-                bt.setBackground(g); bt.setTextColor(on ? 0xFF062014 : Color.WHITE);
-            }
+    private void markSize() { sizeBtn.setText(Brain.RES_NAMES[resIdx] + " · " + Brain.WIDTH_NAMES[widthIdx] + "  ⚙"); }
+
+    /** Settings sheet: detail, brain size, engine, comparison brain, speed test, fresh start. */
+    private void showSettings() {
+        LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(36, 24, 36, 12); box.setBackgroundColor(Nav.PANEL);
+        box.addView(section("Detail", "How many pixels it sees. More detail = slower learning."));
+        LinearLayout r1 = new LinearLayout(this);
+        for (int i = 0; i < Brain.RES.length; i++) { final int ri = i; Button bt = Nav.pill(this, Brain.RES_NAMES[i], i == resIdx);
+            bt.setOnClickListener(v -> { settings.dismiss(); switchConfig(ri, widthIdx); }); r1.addView(bt, cell()); }
+        box.addView(r1);
+        box.addView(section("Brain size", "More neurons can learn more, but each step takes longer."));
+        for (int row = 0; row < 2; row++) {
+            LinearLayout r = new LinearLayout(this);
+            for (int i = row * 3; i < Math.min(Brain.WIDTHS.length, row * 3 + 3); i++) { final int wi = i;
+                Button bt = Nav.pill(this, Brain.WIDTH_NAMES[i] + "\n" + human(Brain.paramsFor(resIdx, i)), i == widthIdx); bt.setTextSize(12);
+                bt.setOnClickListener(v -> { settings.dismiss(); switchConfig(resIdx, wi); }); r.addView(bt, cell()); }
+            box.addView(r);
         }
+        box.addView(section("Options", null));
+        LinearLayout r3 = new LinearLayout(this);
+        Button gpuB = Nav.pill(this, useGpu ? "GPU: on" : "GPU: off", useGpu);
+        gpuB.setOnClickListener(v -> { settings.dismiss(); useGpu = !useGpu; getPreferences(MODE_PRIVATE).edit().putBoolean("gpu", useGpu).apply(); stopBrains(true); startBrains(); });
+        Button blindB = Nav.pill(this, blindOn ? "Blind twin: on" : "Blind twin: off", blindOn);
+        blindB.setOnClickListener(v -> { blindOn = !blindOn; Nav.style(blindB, blindOn); blindB.setText(blindOn ? "Blind twin: on" : "Blind twin: off");
+            getPreferences(MODE_PRIVATE).edit().putBoolean("blind", blindOn).apply(); });
+        r3.addView(gpuB, cell()); r3.addView(blindB, cell());
+        box.addView(r3);
+        TextView hint = new TextView(this); hint.setTextColor(Nav.MUTED); hint.setTextSize(11); hint.setPadding(6, 4, 6, 8);
+        hint.setText("The blind twin learns without knowing how the phone moved, to show what motion adds. Turn it off to learn twice as fast.");
+        box.addView(hint);
+        LinearLayout r4 = new LinearLayout(this);
+        Button speed = Nav.pill(this, "Speed test", false); speed.setOnClickListener(v -> { settings.dismiss(); speedTest(); });
+        Button fresh = Nav.pill(this, "New brain", false);
+        fresh.setOnClickListener(v -> new android.app.AlertDialog.Builder(this).setTitle("Start a new brain?")
+                .setMessage("This erases what the " + Brain.RES_NAMES[resIdx] + " " + Brain.WIDTH_NAMES[widthIdx] + " brain has learned.")
+                .setPositiveButton("Erase", (d, x) -> { settings.dismiss(); resetBrain(); }).setNegativeButton("Cancel", null).show());
+        r4.addView(speed, cell()); r4.addView(fresh, cell());
+        box.addView(r4);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this); sv.addView(box);
+        settings = new android.app.AlertDialog.Builder(this).setView(sv).create();
+        settings.show();
     }
+    private LinearLayout.LayoutParams cell() { LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, -2, 1); l.setMargins(6, 6, 6, 6); return l; }
+    private LinearLayout section(String title, String sub) {
+        LinearLayout h = new LinearLayout(this); h.setOrientation(LinearLayout.VERTICAL); h.setPadding(6, 18, 6, 4);
+        TextView t = new TextView(this); t.setText(title); t.setTextColor(Color.WHITE); t.setTextSize(15); h.addView(t);
+        if (sub != null) { TextView s2 = new TextView(this); s2.setText(sub); s2.setTextColor(Nav.MUTED); s2.setTextSize(11); h.addView(s2); }
+        return h;
+    }
+    static String human(long n) { return n >= 1_000_000 ? String.format(Locale.US, "%.1fM", n / 1e6) : n >= 1000 ? (n / 1000) + "k" : String.valueOf(n); }
 
     @Override protected void onResume() {
         super.onResume();
@@ -384,7 +387,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private void startBrains() {
         int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
         S = Brain.RES[resIdx];
-        synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
+        synchronized (frameLock) { MAXF = maxFrames(S); frames = new byte[MAXF][]; fN = 0; }
         motion = new Brain(resIdx, widthIdx, 1, threads); blind = new Brain(resIdx, widthIdx, 1, threads);
         Snap sn = new Snap();
         long[] st = new long[1];
@@ -458,17 +461,26 @@ public class LearnActivity extends Activity implements SensorEventListener {
     /** The learning loop: sample moments from the last minute, learn, and refresh the visuals. */
     /** Sets up the GPU engine (with a self-test against the CPU engine), runs the learning loop, then brings everything back from the GPU. */
     private void trainLoop() {
-        final int B = resIdx == 2 ? 8 : 12;
+        final int B = Brain.batchFor(resIdx, widthIdx);
         Brain mo = motion, bl = blind;
         String engine = NativeConv.OK ? "native CPU" : "Java CPU";
         GpuApi gpu = null; GpuBrain gm = null, gbl = null;
         if (useGpu) {
             try {
-                gpu = new AndroidGpu();
-                gm = new GpuBrain(mo, gpu, B); gbl = new GpuBrain(bl, gpu, B);
+                String key = "kern_r" + resIdx + "_w" + widthIdx, pref = getPreferences(MODE_PRIVATE).getString(key, null);
+                boolean tiled;
+                if (pref == null) { setMsg("Finding the fastest way to run this brain on the GPU…"); tiled = fasterKernel(mo, B)[0] >= 0; }
+                else tiled = pref.equals("tiled");
+                gpu = new AndroidGpu(); gm = new GpuBrain(mo, gpu, B, tiled);
                 String err = gpuSelfTest(mo, gm, B);
+                if (err != null && tiled) {      // the fast kernels misbehave on this GPU: fall back to the simple ones
+                    gpu.release(); gpu = null; tiled = false;
+                    gpu = new AndroidGpu(); gm = new GpuBrain(mo, gpu, B, false); err = gpuSelfTest(mo, gm, B);
+                }
                 if (err != null) throw new IllegalStateException(err);
-                engine = "GPU (" + gpu.renderer() + ")";
+                getPreferences(MODE_PRIVATE).edit().putString(key, tiled ? "tiled" : "plain").apply();
+                gbl = new GpuBrain(bl, gpu, B, tiled);
+                engine = "GPU, " + (tiled ? "tiled" : "simple") + " kernels, batch " + B + " (" + gpu.renderer() + ")";
             } catch (Throwable e) {
                 if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
                 gpu = null; gm = gbl = null;
@@ -481,6 +493,60 @@ public class LearnActivity extends Activity implements SensorEventListener {
             if (gm != null) try { gm.syncAll(); gbl.syncAll(); } catch (Throwable ignored) { }
             if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
         }
+    }
+
+    /** Times both GPU kernel sets on this brain. Returns {+1 tiled faster | −1 simple faster, samples/s tiled, samples/s simple}.
+     *  Leaves the brain untouched (training happens on GPU copies). */
+    static double[] fasterKernel(Brain br, int B) {
+        double[] sps = new double[2]; int t0 = br.t;
+        for (int k = 0; k < 2; k++) {
+            GpuApi g = null;
+            try {
+                g = new AndroidGpu(); GpuBrain gb = new GpuBrain(br, g, B, k == 0);
+                int n = br.S * br.S; Random r = new Random(1);
+                float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
+                for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = r.nextFloat(); ys[b][q] = r.nextFloat(); }
+                gb.train(xs, as, ys); g.finish();
+                long s0 = System.nanoTime(); int steps = 0;
+                while (steps < 2 || (steps < 20 && System.nanoTime() - s0 < 1_500_000_000L)) { gb.train(xs, as, ys); g.finish(); steps++; }
+                sps[k] = steps * B / ((System.nanoTime() - s0) / 1e9);
+            } catch (Throwable e) { sps[k] = 0; }
+            finally { if (g != null) try { g.release(); } catch (Throwable ignored) { } br.t = t0; }
+        }
+        return new double[]{sps[0] >= sps[1] ? 1 : -1, sps[0], sps[1]};
+    }
+
+    /** Measures learning speed on this phone for several brain sizes, shows a table, and remembers the faster GPU kernels. */
+    private void speedTest() {
+        stopBrains(true);
+        TextView out = new TextView(this); out.setTextColor(Color.WHITE); out.setTextSize(12); out.setTypeface(android.graphics.Typeface.MONOSPACE); out.setPadding(40, 30, 40, 10);
+        out.setText("Measuring… keep the app open (about a minute).");
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).setTitle("Speed test").setView(out).setCancelable(false)
+                .setPositiveButton("Done", null).create();
+        dlg.show(); dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+        final int ri0 = resIdx, wi0 = widthIdx;
+        new Thread(() -> {
+            StringBuilder sb = new StringBuilder("samples/s  (tiled · simple GPU kernels · CPU)\n\n");
+            java.util.LinkedHashSet<String> cfgs = new java.util.LinkedHashSet<>();
+            for (int w = 0; w < Brain.WIDTHS.length; w++) cfgs.add(ri0 + "," + w);
+            for (int r = 0; r < Brain.RES.length; r++) cfgs.add(r + "," + wi0);
+            for (String c : cfgs) {
+                int ri = Integer.parseInt(c.split(",")[0]), wi = Integer.parseInt(c.split(",")[1]), B = Brain.batchFor(ri, wi);
+                Brain br = new Brain(ri, wi, 1, Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1)));
+                double[] k = fasterKernel(br, B);
+                // CPU: one batch, timed
+                int n = br.S * br.S; float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
+                long s0 = System.nanoTime(); br.train(xs, as, ys); double cpu = B / ((System.nanoTime() - s0) / 1e9);
+                br.shutdown();
+                if (k[1] > 0 || k[2] > 0) getPreferences(MODE_PRIVATE).edit().putString("kern_r" + ri + "_w" + wi, k[0] > 0 ? "tiled" : "plain").apply();
+                sb.append(String.format(Locale.US, "%-6s %-6s %6.0f · %6.0f · %5.1f%n", Brain.RES_NAMES[ri], Brain.WIDTH_NAMES[wi], k[1], k[2], cpu));
+                final String txt = sb.toString(); runOnUiThread(() -> out.setText(txt + "\nmeasuring…"));
+            }
+            sb.append("\nThe app now uses the faster GPU kernels for each size.");
+            final String txt = sb.toString();
+            runOnUiThread(() -> { out.setText(txt); out.setTextIsSelectable(true); dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                dlg.setOnDismissListener(d -> startBrains()); });
+        }, "speedtest").start();
     }
 
     /** Compares the GPU gradients with the verified CPU engine on a random batch; returns null if they agree. */
@@ -572,7 +638,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     if (steps > 300) sn.moving = Seg.surpriseMask(sn.surprise, mo.S, 3f);
                 }
                 sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine;
-                sn.steps = steps; sn.frames = Math.min(n, MAXF);
+                sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = B;
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
                 sn.eCopy = eC; sn.eBlind = eB; sn.eMotion = eM; sn.msg = msg;
@@ -669,7 +735,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     : "Learning to predict the next view…";
             label(cv, head, m, y, 0xFFFFFFFF, 14, true);
             y += 20 * d;
-            label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps), m, y, 0xFF9FB1A6, 11, false);
+            label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s (%.0f views/s)", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps, s.sps * s.batch), m, y, 0xFF9FB1A6, 11, false);
             y += 14 * d;
             label(cv, "Engine: " + s.engine, m, y, 0xFF9FB1A6, 11, false);
             y += 14 * d;
@@ -677,13 +743,14 @@ public class LearnActivity extends Activity implements SensorEventListener {
             if (s.filters != null && y + 40 * d < H) {
                 label(cv, "Its first visual filters (edge and contrast detectors)", m, y + 4 * d, 0xFF9FB1A6, 11, false);
                 y += 10 * d;
-                int nf = s.C1; float fs = Math.min(36 * d, (W - 2 * m) / nf - 4 * d);
+                int nf = s.C1, per = Math.min(nf, 16); float fs = Math.min(36 * d, (W - 2 * m) / per - 4 * d);
                 for (int f = 0; f < nf; f++) {
+                    if (y + (f / per + 1) * (fs + 4 * d) > H) break;
                     float mxa = 1e-6f; for (int k = 0; k < 9; k++) mxa = Math.max(mxa, Math.abs(s.filters[f * 9 + k]));
                     for (int k = 0; k < 9; k++) {
                         float v = s.filters[f * 9 + k] / mxa;
                         p.setColor(v > 0 ? Color.rgb((int) (59 + 196 * v), (int) (227 * v + 20), (int) (127 * v + 20)) : Color.rgb((int) (-255 * v), (int) (-79 * v), (int) (-163 * v)));
-                        float fx = m + f * (fs + 4 * d) + (k % 3) * fs / 3, fy = y + (k / 3) * fs / 3;
+                        float fx = m + (f % per) * (fs + 4 * d) + (k % 3) * fs / 3, fy = y + (f / per) * (fs + 4 * d) + (k / 3) * fs / 3;
                         cv.drawRect(fx, fy, fx + fs / 3 + 0.5f, fy + fs / 3 + 0.5f, p);
                     }
                 }
