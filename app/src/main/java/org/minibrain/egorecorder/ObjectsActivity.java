@@ -1,0 +1,455 @@
+package org.minibrain.egorecorder;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ImageFormat;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.SurfaceTexture;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.Image;
+import android.media.ImageReader;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.SystemClock;
+import android.text.InputType;
+import android.util.Range;
+import android.util.Size;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.Random;
+
+/**
+ * Objects: teach the phone a thing by holding the button while you move around it; it then recognises it from
+ * other sides. Meanwhile it keeps learning, without labels, that views seen close together in time belong together
+ * (temporal contiguity), which is how it builds descriptions that stay stable across viewpoints.
+ */
+public class ObjectsActivity extends Activity {
+    static final int MEM = 64;           // stored crop size (px) for taught views
+    static final int MAXF = 600;         // remembered frames (~20 s)
+
+    private TextureView preview;
+    private Overlay overlay;
+    private TextView status;
+    private LinearLayout shelf;
+    private Button teachBtn, regionsBtn, learnBtn;
+    private Button[] resBtns = new Button[2];
+
+    private CameraManager camMgr; private CameraDevice camera; private CameraCaptureSession session; private ImageReader reader;
+    private int sensorOrientation = 90;
+    private HandlerThread camThread; private Handler camHandler;
+
+    private final Object frameLock = new Object();
+    private byte[][] frames = new byte[MAXF][]; private long fN = 0;
+    private volatile int R = 64;          // stored frame side (= 2·S)
+
+    private volatile int resIdx = 0;
+    private WorldBrain brain; private Thread worker; private volatile boolean running = false;
+    private volatile boolean learning = true, showRegions = false, teaching = false;
+
+    // taught objects (guarded by objLock): name + views (MEM×MEM bytes)
+    static final class Obj { String name; List<byte[]> views = new ArrayList<>(); float[][] emb; }
+    private final Object objLock = new Object();
+    private final List<Obj> objects = new ArrayList<>();
+    private final List<byte[]> pending = new ArrayList<>();
+
+    static final class Snap { String label = "", detail = ""; float score; int[] regions; int K = 5; long steps; double sps; String msg = "Point at something and hold the button to teach it."; }
+    private volatile Snap snap = new Snap();
+    private final Random rnd = new Random();
+
+    // ================================================================== UI
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(0xFF0B110E);
+
+        LinearLayout top = new LinearLayout(this); top.setPadding(16, 12, 16, 8);
+        for (int i = 0; i < 2; i++) { final int ri = i; Button bt = pill(WorldBrain.RES_NAMES[i]); bt.setOnClickListener(v -> switchRes(ri)); resBtns[i] = bt; top.addView(bt, new LinearLayout.LayoutParams(0, 110, 1)); }
+        Button lr = pill("Learn screen"); lr.setOnClickListener(v -> finish()); top.addView(lr, new LinearLayout.LayoutParams(0, 110, 1.3f));
+        Button rec = pill("Recorder"); rec.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class))); top.addView(rec, new LinearLayout.LayoutParams(0, 110, 1.1f));
+        root.addView(top, new LinearLayout.LayoutParams(-1, -2));
+
+        int w = getResources().getDisplayMetrics().widthPixels;
+        FrameLayout pv = new FrameLayout(this);
+        preview = new TextureView(this); pv.addView(preview, new FrameLayout.LayoutParams(w, w * 4 / 3));
+        overlay = new Overlay(this); pv.addView(overlay, new FrameLayout.LayoutParams(w, w * 4 / 3));
+        root.addView(pv, new LinearLayout.LayoutParams(w, 0, 1));
+
+        status = new TextView(this); status.setTextColor(0xFFB9CDC0); status.setTextSize(12); status.setPadding(24, 6, 24, 0);
+        root.addView(status, new LinearLayout.LayoutParams(-1, -2));
+
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        shelf = new LinearLayout(this); shelf.setPadding(16, 8, 16, 8); hs.addView(shelf);
+        root.addView(hs, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout bottom = new LinearLayout(this); bottom.setPadding(16, 4, 16, 20);
+        teachBtn = pill("Hold to teach"); teachBtn.setTextSize(16);
+        GradientDrawable tg = new GradientDrawable(); tg.setCornerRadius(60); tg.setColor(0xFFE0245E); teachBtn.setBackground(tg);
+        teachBtn.setOnTouchListener((v, e) -> {
+            if (e.getAction() == MotionEvent.ACTION_DOWN) { synchronized (objLock) { pending.clear(); } teaching = true; teachBtn.setText("Move around it…"); }
+            else if (e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) { teaching = false; teachBtn.setText("Hold to teach"); askName(); }
+            return true; });
+        regionsBtn = pill("Regions: off"); regionsBtn.setOnClickListener(v -> { showRegions = !showRegions; regionsBtn.setText(showRegions ? "Regions: on" : "Regions: off"); });
+        learnBtn = pill("Learning: on"); learnBtn.setOnClickListener(v -> { learning = !learning; learnBtn.setText(learning ? "Learning: on" : "Learning: off"); });
+        bottom.addView(teachBtn, new LinearLayout.LayoutParams(0, 150, 1.6f));
+        bottom.addView(regionsBtn, new LinearLayout.LayoutParams(0, 150, 1));
+        bottom.addView(learnBtn, new LinearLayout.LayoutParams(0, 150, 1));
+        root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
+        setContentView(root);
+
+        camMgr = (CameraManager) getSystemService(CAMERA_SERVICE);
+        resIdx = getPreferences(MODE_PRIVATE).getInt("res", 0);
+        markRes();
+        loadObjects(); refreshShelf();
+    }
+
+    private Button pill(String t) {
+        Button bt = new Button(this); bt.setText(t); bt.setAllCaps(false); bt.setTextSize(13); bt.setTextColor(Color.WHITE);
+        GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60); g.setColor(0xFF22302A); bt.setBackground(g); return bt;
+    }
+    private void markRes() {
+        for (int i = 0; i < 2; i++) { GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60); g.setColor(i == resIdx ? 0xFF3BE37F : 0xFF22302A);
+            resBtns[i].setBackground(g); resBtns[i].setTextColor(i == resIdx ? 0xFF062014 : Color.WHITE); }
+    }
+
+    private void askName() {
+        final List<byte[]> views; synchronized (objLock) { views = new ArrayList<>(pending); pending.clear(); }
+        if (views.size() < 3) { Toast("Hold the button a bit longer while pointing at the object."); return; }
+        final EditText in = new EditText(this); in.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        in.setHint("e.g. mug");
+        new AlertDialog.Builder(this).setTitle("What is it? (" + views.size() + " views)").setView(in)
+            .setPositiveButton("Save", (d, wh) -> {
+                String name = in.getText().toString().trim(); if (name.isEmpty()) name = "Object " + (objects.size() + 1);
+                synchronized (objLock) {
+                    Obj found = null; for (Obj o : objects) if (o.name.equalsIgnoreCase(name)) found = o;
+                    if (found == null) { found = new Obj(); found.name = name; objects.add(found); }
+                    found.views.addAll(views); while (found.views.size() > 200) found.views.remove(0); found.emb = null;
+                }
+                saveObjects(); refreshShelf();
+            }).setNegativeButton("Discard", null).show();
+    }
+
+    private void Toast(String s) { runOnUiThread(() -> android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show()); }
+
+    private void refreshShelf() {
+        runOnUiThread(() -> {
+            shelf.removeAllViews();
+            List<Obj> copy; synchronized (objLock) { copy = new ArrayList<>(objects); }
+            if (copy.isEmpty()) { TextView t = new TextView(this); t.setText("Nothing taught yet."); t.setTextColor(0xFF9FB1A6); shelf.addView(t); return; }
+            for (Obj o : copy) {
+                LinearLayout c = new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL); c.setPadding(8, 0, 8, 0); c.setGravity(Gravity.CENTER_HORIZONTAL);
+                ImageView iv = new ImageView(this); iv.setImageBitmap(gray(o.views.get(o.views.size() / 2), MEM)); iv.setScaleType(ImageView.ScaleType.FIT_XY);
+                c.addView(iv, new LinearLayout.LayoutParams(130, 130));
+                TextView t = new TextView(this); t.setText(o.name + " · " + o.views.size()); t.setTextColor(Color.WHITE); t.setTextSize(11); c.addView(t);
+                c.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Forget “" + o.name + "”?")
+                        .setPositiveButton("Forget", (d, wh) -> { synchronized (objLock) { objects.remove(o); } saveObjects(); refreshShelf(); })
+                        .setNegativeButton("Keep", null).show());
+                shelf.addView(c);
+            }
+        });
+    }
+
+    static Bitmap gray(byte[] b, int s) { int[] c = new int[s * s]; for (int k = 0; k < s * s; k++) { int g = b[k] & 0xFF; c[k] = Color.rgb(g, g, g); } return Bitmap.createBitmap(c, s, s, Bitmap.Config.ARGB_8888); }
+
+    // ================================================================== lifecycle
+    @Override protected void onResume() {
+        super.onResume();
+        camThread = new HandlerThread("cam"); camThread.start(); camHandler = new Handler(camThread.getLooper());
+        startBrain();
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+        else whenReady();
+    }
+    @Override public void onRequestPermissionsResult(int rc, String[] p, int[] r) { if (r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) whenReady(); }
+    private void whenReady() {
+        if (preview.isAvailable()) openCamera();
+        else preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) { openCamera(); }
+            public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) { }
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return true; }
+            public void onSurfaceTextureUpdated(SurfaceTexture s) { } });
+    }
+    @Override protected void onPause() {
+        stopBrain(true);
+        try { if (session != null) session.close(); } catch (Exception ignored) { }
+        if (camera != null) camera.close(); if (reader != null) reader.close();
+        session = null; camera = null; reader = null; camThread.quitSafely();
+        super.onPause();
+    }
+
+    // ================================================================== camera
+    private void openCamera() {
+        try {
+            String id = null; CameraCharacteristics ch = null;
+            for (String c : camMgr.getCameraIdList()) { CameraCharacteristics cc = camMgr.getCameraCharacteristics(c); Integer f = cc.get(CameraCharacteristics.LENS_FACING);
+                if (f != null && f == CameraCharacteristics.LENS_FACING_BACK) { id = c; ch = cc; break; } }
+            if (id == null) return;
+            Integer so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION); sensorOrientation = so == null ? 90 : so;
+            StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            Size best = null; long bs = Long.MAX_VALUE;
+            for (Size s : map.getOutputSizes(ImageFormat.YUV_420_888)) { long sc = Math.abs((long) s.getWidth() * s.getHeight() - 640L * 480) + (s.getWidth() * 3 == s.getHeight() * 4 ? 0 : 100_000); if (sc < bs) { bs = sc; best = s; } }
+            final Size ys = best;
+            reader = ImageReader.newInstance(ys.getWidth(), ys.getHeight(), ImageFormat.YUV_420_888, 4);
+            reader.setOnImageAvailableListener(this::onImage, camHandler);
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
+            camMgr.openCamera(id, new CameraDevice.StateCallback() {
+                public void onOpened(CameraDevice d) { camera = d; startSession(ys); }
+                public void onDisconnected(CameraDevice d) { d.close(); camera = null; }
+                public void onError(CameraDevice d, int e) { d.close(); camera = null; } }, camHandler);
+        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+    }
+    private void startSession(Size ys) {
+        try {
+            SurfaceTexture st = preview.getSurfaceTexture(); st.setDefaultBufferSize(ys.getWidth(), ys.getHeight());
+            Surface prev = new Surface(st);
+            CaptureRequest.Builder rb = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            rb.addTarget(prev); rb.addTarget(reader.getSurface());
+            rb.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(30, 30));
+            camera.createCaptureSession(Arrays.asList(prev, reader.getSurface()), new CameraCaptureSession.StateCallback() {
+                public void onConfigured(CameraCaptureSession s) { session = s; try { s.setRepeatingRequest(rb.build(), null, camHandler); } catch (Exception ignored) { } }
+                public void onConfigureFailed(CameraCaptureSession s) { setMsg("Camera session failed"); } }, camHandler);
+        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+    }
+
+    /** upright centre square of the camera frame, downsampled to side n (grey bytes) */
+    private byte[] square(Image im, int n) {
+        Image.Plane yp = im.getPlanes()[0]; ByteBuffer buf = yp.getBuffer();
+        int rs = yp.getRowStride(), ps = yp.getPixelStride(), W = im.getWidth(), H = im.getHeight();
+        int side = Math.min(W, H), x0 = (W - side) / 2, y0 = (H - side) / 2;
+        byte[] f = new byte[n * n];
+        for (int oy = 0; oy < n; oy++) for (int ox = 0; ox < n; ox++) {
+            int acc = 0, c = 0;
+            for (int jy = 0; jy < 2; jy++) for (int jx = 0; jx < 2; jx++) {
+                int u = (int) ((ox + (jx + 0.5f) / 2f) * side / n), v = (int) ((oy + (jy + 0.5f) / 2f) * side / n), sx, sy;
+                switch (sensorOrientation) { case 90: sx = v; sy = side - 1 - u; break; case 270: sx = side - 1 - v; sy = u; break; case 180: sx = side - 1 - u; sy = side - 1 - v; break; default: sx = u; sy = v; }
+                acc += buf.get((y0 + sy) * rs + (x0 + sx) * ps) & 0xFF; c++;
+            }
+            f[oy * n + ox] = (byte) (acc / c);
+        }
+        return f;
+    }
+
+    private long lastTeach = 0;
+    private void onImage(ImageReader r) {
+        Image im = r.acquireNextImage(); if (im == null) return;
+        try {
+            int n = R; byte[] f = square(im, n);
+            synchronized (frameLock) { if (n != R) return; frames[(int) (fN % MAXF)] = f; fN++; }
+            long now = SystemClock.elapsedRealtime();
+            if (teaching && now - lastTeach > 100) {
+                lastTeach = now;
+                byte[] c = cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM);   // the reticle: centre half of the square
+                synchronized (objLock) { if (pending.size() < 120) pending.add(c); }
+            }
+        } finally { im.close(); }
+    }
+
+    // ================================================================== image helpers
+    /** bilinear crop (square, side sz, top-left x0,y0) of an n×n byte image, resized to out×out bytes */
+    static byte[] cropBytes(byte[] im, int n, float x0, float y0, float sz, int out) {
+        byte[] o = new byte[out * out];
+        for (int y = 0; y < out; y++) for (int x = 0; x < out; x++) {
+            float u = x0 + (x + 0.5f) * sz / out - 0.5f, v = y0 + (y + 0.5f) * sz / out - 0.5f;
+            u = Math.max(0, Math.min(n - 1.001f, u)); v = Math.max(0, Math.min(n - 1.001f, v));
+            int iu = (int) u, iv = (int) v; float fu = u - iu, fv = v - iv;
+            float val = ((im[iv * n + iu] & 0xFF) * (1 - fu) + (im[iv * n + iu + 1] & 0xFF) * fu) * (1 - fv) + ((im[(iv + 1) * n + iu] & 0xFF) * (1 - fu) + (im[(iv + 1) * n + iu + 1] & 0xFF) * fu) * fv;
+            o[y * out + x] = (byte) Math.round(val);
+        }
+        return o;
+    }
+    static float[] toF(byte[] b, float contrast, float bright) { float[] f = new float[b.length]; for (int k = 0; k < b.length; k++) f[k] = Math.max(0, Math.min(1, ((b[k] & 0xFF) / 255f - 0.5f) * contrast + 0.5f + bright)); return f; }
+    static float[] norm(float[] e) { double s = 1e-9; for (float v : e) s += v * v; s = Math.sqrt(s); for (int k = 0; k < e.length; k++) e[k] /= s; return e; }
+
+    /** Description used for recognition: the brain's deep features pooled over the crop, joined with a small normalised pixel template. */
+    float[] embed(WorldBrain b, byte[] crop, int cropSide) {
+        int S = b.S; byte[] c = cropSide == S ? crop : cropBytes(crop, cropSide, 0, 0, cropSide, S);
+        float[] x = toF(c, 1, 0);
+        float[] z = b.describeDeep(x); int C = b.C2, nn = WorldBrain.G * WorldBrain.G;
+        float[] e = new float[C]; for (int ch = 0; ch < C; ch++) { float s = 0; for (int k = 0; k < nn; k++) s += z[ch * nn + k]; e[ch] = s / nn; }
+        norm(e);
+        byte[] t = cropBytes(c, S, 0, 0, S, 16); float[] tf = new float[256]; double m = 0;
+        for (int k = 0; k < 256; k++) { tf[k] = (t[k] & 0xFF) / 255f; m += tf[k]; } m /= 256; for (int k = 0; k < 256; k++) tf[k] -= m; norm(tf);
+        float[] out = new float[C + 256]; for (int k = 0; k < C; k++) out[k] = e[k] * W_DEEP; for (int k = 0; k < 256; k++) out[C + k] = tf[k] * W_TEMPLATE;
+        return norm(out);
+    }
+    static float W_DEEP = 1f, W_TEMPLATE = 1f;
+
+    // ================================================================== brain
+    private File brainFile() { return new File(getFilesDir(), "objbrain_r" + resIdx + ".bin"); }
+    private void startBrain() {
+        int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
+        R = 2 * WorldBrain.RES[resIdx];
+        synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
+        brain = new WorldBrain(resIdx, 1, 5, threads);
+        File f = brainFile();
+        if (f.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) { brain.load(in); } catch (Exception ignored) { }
+        synchronized (objLock) { for (Obj o : objects) o.emb = null; }
+        running = true; worker = new Thread(this::loop, "objects"); worker.setPriority(Thread.NORM_PRIORITY - 1); worker.start();
+    }
+    private void stopBrain(boolean save) {
+        running = false; if (worker != null) try { worker.join(15000); } catch (InterruptedException ignored) { }
+        if (save && brain != null) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }
+        if (brain != null) brain.shutdown(); brain = null;
+    }
+    private void switchRes(int ri) {
+        if (ri == resIdx) return; stopBrain(true); resIdx = ri; getPreferences(MODE_PRIVATE).edit().putInt("res", ri).apply(); markRes(); startBrain();
+    }
+    private void setMsg(String m) { Snap s = snap; s.msg = m; overlay.postInvalidate(); }
+
+    private void loop() {
+        WorldBrain b = brain; final int B = 24; long t0 = SystemClock.elapsedRealtime(), s0 = b.steps(), lastRec = 0, lastEmb = 0;
+        Seg.KMeans km = new Seg.KMeans(5, 0.4f);
+        String label = "", detail = ""; float score = 0; int[] regions = null;
+        while (running) {
+            long now = SystemClock.elapsedRealtime(); long avail; int n = R;
+            synchronized (frameLock) { avail = fN; }
+            try {
+                // ---- learn: views close in time belong together (temporal contiguity), plus taught views of the same object
+                if (learning && avail > 60) {
+                    float[][] xa = new float[B][], xb = new float[B][]; int S = b.S;
+                    List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
+                    for (int k = 0; k < B; k++) {
+                        if (!objs.isEmpty() && rnd.nextFloat() < 0.25f) {
+                            Obj o = objs.get(rnd.nextInt(objs.size())); byte[] va, vb;
+                            synchronized (objLock) { if (o.views.size() < 2) { k--; continue; } va = o.views.get(rnd.nextInt(o.views.size())); vb = o.views.get(rnd.nextInt(o.views.size())); }
+                            xa[k] = augCrop(va, MEM, S); xb[k] = augCrop(vb, MEM, S);
+                        } else {
+                            long lo = Math.max(0, avail - MAXF + 2), hi = avail - 2; long i = lo + (long) (rnd.nextDouble() * (hi - lo)), j = Math.min(hi + 1, i + 1 + rnd.nextInt(30));
+                            byte[] fa, fb; synchronized (frameLock) { fa = frames[(int) (i % MAXF)]; fb = frames[(int) (j % MAXF)]; }
+                            if (fa == null || fb == null || fa.length != n * n || fb.length != n * n) { k--; if (rnd.nextInt(50) == 0) break; continue; }
+                            float sa = n * (0.4f + 0.6f * rnd.nextFloat()), sb = n * (0.4f + 0.6f * rnd.nextFloat());
+                            float ax = rnd.nextFloat() * (n - sa), ay = rnd.nextFloat() * (n - sa);
+                            float bx = Math.max(0, Math.min(n - sb, ax + sa / 2 - sb / 2 + (rnd.nextFloat() - 0.5f) * n * 0.2f)), by = Math.max(0, Math.min(n - sb, ay + sa / 2 - sb / 2 + (rnd.nextFloat() - 0.5f) * n * 0.2f));
+                            xa[k] = jitter(cropBytes(fa, n, ax, ay, sa, S)); xb[k] = jitter(cropBytes(fb, n, bx, by, sb, S));
+                        }
+                    }
+                    boolean full = true; for (float[] q : xa) if (q == null) full = false;
+                    if (full) b.trainGlobal(xa, xb); else Thread.sleep(20);
+                } else Thread.sleep(30);
+
+                // ---- refresh the descriptions of taught views (the brain keeps changing)
+                if (now - lastEmb > 3000) {
+                    lastEmb = now; List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
+                    for (Obj o : objs) { List<byte[]> vs; synchronized (objLock) { vs = new ArrayList<>(o.views); }
+                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), MEM); o.emb = em; }
+                }
+                // ---- recognise what is in the reticle, and (optionally) find regions
+                if (now - lastRec > 150) {
+                    lastRec = now; byte[] f; synchronized (frameLock) { f = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; }
+                    if (f != null && f.length == n * n) {
+                        float[] q = embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM);
+                        List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
+                        float best = -1, second = -1; String bn = "";
+                        for (Obj o : objs) { float[][] em = o.emb; if (em == null) continue; float mx = -1;
+                            for (float[] e : em) { float s = 0; for (int k = 0; k < e.length; k++) s += e[k] * q[k]; mx = Math.max(mx, s); }
+                            if (mx > best) { second = best; best = mx; bn = o.name; } else if (mx > second) second = mx; }
+                        score = best;
+                        if (objs.isEmpty()) { label = ""; detail = ""; }
+                        else if (best > 0.80f && (objs.size() == 1 || best - second > 0.02f)) { label = bn; detail = String.format(Locale.US, "match %.2f · next %.2f", best, Math.max(0, second)); }
+                        else { label = "?"; detail = String.format(Locale.US, "closest: %s (%.2f)", bn, best); }
+                        if (showRegions) {
+                            float[] full = toF(cropBytes(f, n, 0, 0, n, b.S), 1, 0);
+                            float[] z = b.describeDeep(full); int C = b.C2, nn = WorldBrain.G * WorldBrain.G;
+                            float[][] cells = new float[nn][C]; for (int k = 0; k < nn; k++) { for (int c = 0; c < C; c++) cells[k][c] = z[c * nn + k]; norm(cells[k]); }
+                            regions = km.run(cells, WorldBrain.G, 6);
+                        } else regions = null;
+                    }
+                    Snap s = new Snap(); s.label = label; s.detail = detail; s.score = score; s.regions = regions; s.steps = b.steps();
+                    double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
+                    s.msg = teaching ? "Teaching: " + pending.size() + " views — move slowly around it" : null;
+                    snap = s; overlay.postInvalidate();
+                    runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps,
+                            learning ? " · learning from what you look at" : " · learning paused")));
+                }
+            } catch (RuntimeException e) { return; }
+            catch (InterruptedException e) { return; }
+        }
+    }
+    private float[] jitter(byte[] c) { return toF(c, 0.8f + 0.4f * rnd.nextFloat(), (rnd.nextFloat() - 0.5f) * 0.2f); }
+    private float[] augCrop(byte[] v, int side, int S) {
+        float sc = side * (0.7f + 0.3f * rnd.nextFloat()), x0 = rnd.nextFloat() * (side - sc), y0 = rnd.nextFloat() * (side - sc);
+        return jitter(cropBytes(v, side, x0, y0, sc, S));
+    }
+
+    // ================================================================== persistence
+    private void saveObjects() {
+        synchronized (objLock) {
+            try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(new File(getFilesDir(), "objects.bin"))))) {
+                o.writeInt(0x0B1E); o.writeInt(objects.size());
+                for (Obj ob : objects) { o.writeUTF(ob.name); o.writeInt(ob.views.size()); for (byte[] v : ob.views) o.write(v); }
+            } catch (Exception ignored) { }
+        }
+    }
+    private void loadObjects() {
+        File f = new File(getFilesDir(), "objects.bin"); if (!f.exists()) return;
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+            if (in.readInt() != 0x0B1E) return; int n = in.readInt();
+            synchronized (objLock) { for (int i = 0; i < n; i++) { Obj o = new Obj(); o.name = in.readUTF(); int v = in.readInt();
+                for (int k = 0; k < v; k++) { byte[] b = new byte[MEM * MEM]; in.readFully(b); o.views.add(b); } objects.add(o); } }
+        } catch (Exception ignored) { }
+    }
+
+    // ================================================================== overlay: reticle, label, regions
+    final class Overlay extends View {
+        final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG); final float d = getResources().getDisplayMetrics().density;
+        final int[] COL = {0x663BE37F, 0x66FF4FA3, 0x6658C8FF, 0x66FFC34D, 0x66B48CFF};
+        Overlay(Context c) { super(c); }
+        @Override protected void onDraw(Canvas cv) {
+            Snap s = snap; float W = getWidth(), H = getHeight(), top = (H - W) / 2;   // the analysed centre square
+            if (s.regions != null) { float cs = W / WorldBrain.G;
+                for (int k = 0; k < s.regions.length; k++) { p.setStyle(Paint.Style.FILL); p.setColor(COL[s.regions[k] % COL.length]);
+                    cv.drawRect((k % WorldBrain.G) * cs, top + (k / WorldBrain.G) * cs, (k % WorldBrain.G + 1) * cs, top + (k / WorldBrain.G + 1) * cs, p); } }
+            RectF r = new RectF(W / 4, top + W / 4, W * 3 / 4, top + W * 3 / 4);
+            boolean known = s.label.length() > 0 && !s.label.equals("?");
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(4 * d); p.setColor(teaching ? 0xFFE0245E : known ? 0xFF3BE37F : 0xCCFFFFFF);
+            cv.drawRoundRect(r, 18 * d, 18 * d, p);
+            p.setStyle(Paint.Style.FILL);
+            String big = teaching ? "Teaching…" : s.label;
+            if (big.length() > 0) { p.setTextSize(26 * d); p.setFakeBoldText(true); float tw = p.measureText(big);
+                p.setColor(0xCC0B110E); cv.drawRoundRect(W / 2 - tw / 2 - 14 * d, r.top - 50 * d, W / 2 + tw / 2 + 14 * d, r.top - 12 * d, 12 * d, 12 * d, p);
+                p.setColor(Color.WHITE); cv.drawText(big, W / 2 - tw / 2, r.top - 22 * d, p); }
+            p.setFakeBoldText(false); p.setTextSize(12 * d);
+            String sub = s.msg != null ? s.msg : s.detail;
+            if (sub != null && sub.length() > 0) { float tw = p.measureText(sub); p.setColor(0xCC0B110E); cv.drawRoundRect(W / 2 - tw / 2 - 8 * d, r.bottom + 8 * d, W / 2 + tw / 2 + 8 * d, r.bottom + 30 * d, 8 * d, 8 * d, p);
+                p.setColor(0xFFCFE3D6); cv.drawText(sub, W / 2 - tw / 2, r.bottom + 24 * d, p); }
+            if (s.regions != null) { p.setColor(0xFFCFE3D6); cv.drawText("Regions (experimental): grouped by learned features", 10 * d, top + W + 18 * d, p); }
+        }
+    }
+}

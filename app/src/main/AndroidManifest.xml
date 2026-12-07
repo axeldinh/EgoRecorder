@@ -13,6 +13,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".ObjectsActivity" android:exported="false" android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustPan" />
         <activity android:name=".MainActivity" android:exported="false" android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|keyboardHidden" />
     </application>

@@ -11,7 +11,13 @@ Two screens:
 - Pink outlines on the live view: regions it could not predict (things moving on their own). Unsupervised, from prediction error.
 - It remembers the last ~60 s of views and trains on random moments from them.
 
-**2. Recorder.** Records datasets for training bigger models off the phone:
+**2. Objects.** Teach the phone a thing by holding "Hold to teach" while you move around it (it stores views every 0.1 s), name it, and it recognises it from other sides.
+- In the background it keeps learning, without labels, that views seen close together in time belong together (temporal contiguity, as in Li & DiCarlo 2008), using a VICReg objective with an expander (`WorldBrain.java`). Taught views of the same object are used as extra pairs.
+- Recognition = best match of the reticle view against all taught views, using the brain's learned features joined with a small pixel template.
+- "Regions" shows an experimental automatic grouping of the view by learned features (weak; see notes).
+- Tested on COIL-20 (real photos, 72 viewpoints per object) with objects the brain never saw while learning: from one remembered view, learned features rose from 58% to 66% (clean) and from 41% to 58% (cluttered backgrounds); learned features + template reached 76–77% from one view and 88–93% from four views (chance 10%).
+
+**3. Recorder.** Records datasets for training bigger models off the phone:
 
 Android app that records **video and motion sensors on one clock**, for training a world model from self-motion (predicting how the view changes when you move).
 

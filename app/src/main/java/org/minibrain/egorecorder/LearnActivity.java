@@ -128,9 +128,9 @@ public class LearnActivity extends Activity implements SensorEventListener {
             resBtns[i] = bt;
             top.addView(bt, new LinearLayout.LayoutParams(0, 110, 1));
         }
-        Button rec = pill("Recorder");
-        rec.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class)));
-        top.addView(rec, new LinearLayout.LayoutParams(0, 110, 1.1f));
+        Button objs = pill("Objects");
+        objs.setOnClickListener(v -> startActivity(new Intent(this, ObjectsActivity.class)));
+        top.addView(objs, new LinearLayout.LayoutParams(0, 110, 1.1f));
         root.addView(top, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout top2 = new LinearLayout(this);
         top2.setPadding(16, 4, 16, 8);
@@ -141,6 +141,9 @@ public class LearnActivity extends Activity implements SensorEventListener {
             widthBtns[i] = bt;
             top2.addView(bt, new LinearLayout.LayoutParams(0, 110, 1));
         }
+        Button rec = pill("Recorder");
+        rec.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class)));
+        top2.addView(rec, new LinearLayout.LayoutParams(0, 110, 1.1f));
         root.addView(top2, new LinearLayout.LayoutParams(-1, -2));
 
         FrameLayout pv = new FrameLayout(this);
