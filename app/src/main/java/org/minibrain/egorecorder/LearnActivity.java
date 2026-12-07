@@ -623,7 +623,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     : "Learning to predict the next view…";
             label(cv, head, m, y, 0xFFFFFFFF, 14, true);
             y += 20 * d;
-            label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s · %d views", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps, s.frames), m, y, 0xFF9FB1A6, 11, false);
+            label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s · %s engine", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps, NativeConv.OK ? "native" : "Java"), m, y, 0xFF9FB1A6, 11, false);
             y += 14 * d;
             // --- first-layer filters
             if (s.filters != null && y + 40 * d < H) {

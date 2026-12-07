@@ -2,7 +2,7 @@
 
 Two screens:
 
-**1. Learn (opens first).** The phone learns live to predict what its camera will see 0.2 s ahead, from the current view plus its own movement (gyroscope + accelerometer). Everything runs on the phone, in plain Java (`Brain.java`: a small convolutional network with movement-modulated channels (FiLM), hand-written backpropagation, Adam, multithreaded).
+**1. Learn (opens first).** The phone learns live to predict what its camera will see 0.2 s ahead, from the current view plus its own movement (gyroscope + accelerometer). Everything runs on the phone. The convolutions run in native C (`app/src/main/cpp/brainnative.c`), vectorised with NEON on arm64, 2–3× faster than the Java fallback; the rest is plain Java (`Brain.java`: a small convolutional network with movement-modulated channels (FiLM), hand-written backpropagation, Adam, multithreaded).
 - Three views: what it sees now, what it imagined 0.2 s earlier for this moment, and a surprise map (where it was wrong).
 - Learning curves for three predictors trained on the same moments: copying the last view (no learning), a blind brain (no movement data) and a brain that knows its movement. The gap between the last two is what self-motion knowledge buys.
 - Its first-layer visual filters, live.

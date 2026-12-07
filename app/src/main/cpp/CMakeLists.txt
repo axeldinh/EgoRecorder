@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(brainnative C)
+add_library(brainnative SHARED brainnative.c)
+# -O3 + fast-math lets the compiler vectorise the convolution loops (NEON on arm64)
+target_compile_options(brainnative PRIVATE -O3 -ffast-math -fno-finite-math-only)

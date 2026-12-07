@@ -6,9 +6,11 @@ android {
         applicationId 'org.minibrain.egorecorder'
         minSdk 29
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '1.1'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
+    externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     buildTypes { release { minifyEnabled false; signingConfig signingConfigs.debug } }
 }

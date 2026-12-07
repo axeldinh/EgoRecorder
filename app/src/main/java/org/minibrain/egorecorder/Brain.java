@@ -88,6 +88,14 @@ public final class Brain {
             return p;
         }
         float[] fwd(float[] P, float[] in, int H) {
+            if (NativeConv.OK) { int Ho = H / st; float[] out = new float[co * Ho * Ho]; NativeConv.fwd(P, off, bOff, ci, co, st, in, H, out); return out; }
+            return fwdJava(P, in, H);
+        }
+        float[] bwd(float[] P, float[] g, float[] in, int H, float[] dout) {
+            if (NativeConv.OK) { float[] din = new float[ci * H * H]; NativeConv.bwd(P, g, off, bOff, ci, co, st, in, H, dout, din); return din; }
+            return bwdJava(P, g, in, H, dout);
+        }
+        float[] fwdJava(float[] P, float[] in, int H) {
             int Ho = H / st, Hp = H + 2; float[] pin = pad(in, ci, H); float[] out = new float[co * Ho * Ho];
             for (int o = 0; o < co; o++) {
                 int ob = o * Ho * Ho; float bias = P[bOff + o];
@@ -116,7 +124,7 @@ public final class Brain {
             }
             return out;
         }
-        float[] bwd(float[] P, float[] g, float[] in, int H, float[] dout) {
+        float[] bwdJava(float[] P, float[] g, float[] in, int H, float[] dout) {
             int Ho = H / st, Hp = H + 2; float[] pin = pad(in, ci, H); float[] dpin = new float[ci * Hp * Hp];
             for (int o = 0; o < co; o++) {
                 int ob = o * Ho * Ho; float sb = 0;

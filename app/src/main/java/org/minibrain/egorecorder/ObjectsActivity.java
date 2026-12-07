@@ -395,7 +395,7 @@ public class ObjectsActivity extends Activity {
                     double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
                     s.msg = teaching ? "Teaching: " + pending.size() + " views — move slowly around it" : null;
                     snap = s; overlay.postInvalidate();
-                    runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps,
+                    runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s · %s engine%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, NativeConv.OK ? "native" : "Java",
                             learning ? " · learning from what you look at" : " · learning paused")));
                 }
             } catch (RuntimeException e) { return; }
