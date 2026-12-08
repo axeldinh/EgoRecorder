@@ -689,6 +689,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         final boolean shared = gm != null && !blindOn;
         int bc = Math.max(1, B / 2); double tCpuSum = 0, tWaitSum = 0; int nTimed = 0;
         java.util.concurrent.Future<Float> blindPending = null;   // the blind twin's step on the processor, if still running
+        boolean blindPendingMeasured = false;                      // ...and whether its batch was a measured one (all fresh moments)
         long viewsM = 0, viewsB = 0;   // views each brain has learned from since this start
         long offered;                  // frames up to here have been offered to long-term memory
         synchronized (frameLock) { offered = fN - 1; }
@@ -701,6 +702,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
             // still gets the plain view (it has no sensors, and the push uses the gyroscope); the copy curve still copies xs.
             float[][] xs = new float[Bt][], xw = new float[Bt][], as = new float[Bt][], ys = new float[Bt][], zs = new float[Bt][];
             int got = 0, rep = 0; long avail;
+            // Every 4th batch is all fresh moments and only those are measured, so every curve is scored on exactly the
+            // same moments (replayed ones were stored already pushed, so copying can't be scored on them); the other
+            // batches replay a third, which keeps the overall replay share at a quarter.
+            final boolean measure = steps % 4 == 0;
             synchronized (frameLock) { avail = fN; }
             Reservoir mem = memory;
             if (!paused && avail > K + 30 && mem != null) {
@@ -717,7 +722,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     if (a != null) mem.offer(xb, a, yb);
                 }
                 // a share of the batch replayed from long-term memory, the rest from the last minute
-                for (int q = mem.share(Bt); got < q; ) {
+                for (int q = measure || mem.share(Bt) == 0 ? 0 : Math.round(Bt / 3f); got < q; ) {
                     float[] a = new float[Brain.A]; byte[][] m = mem.sample(a);
                     if (m == null) break;
                     float[] x = toF(m[0]), y = toF(m[1]);
@@ -751,11 +756,11 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     // With the GPU on the main brain, the blind twin learns on the processor alongside, from the same moments,
                     // but never holds the GPU up: if its last step is still running, this batch goes without it.
                     if (useBlind && gm != null) {
-                        if (blindPending != null && blindPending.isDone()) { lb = blindPending.get(); if (gBl.check(lb, null)) lb = (float) eB; blindGot = true; blindPending = null; viewsB += Math.min(B, Brain.batchFor(resIdx, widthIdx)); }
+                        if (blindPending != null && blindPending.isDone()) { lb = blindPending.get(); if (gBl.check(lb, null)) lb = (float) eB; blindGot = blindPendingMeasured; blindPending = null; viewsB += Math.min(B, Brain.batchFor(resIdx, widthIdx)); }
                         if (blindPending == null) {
                             int nb = Math.min(B, Brain.batchFor(resIdx, widthIdx));
                             final float[][] fx = Arrays.copyOf(xs, nb), fz = Arrays.copyOf(zs, nb), fy = Arrays.copyOf(ys, nb);
-                            blindPending = blindExec.submit(() -> bl.train(fx, fz, fy));
+                            blindPending = blindExec.submit(() -> bl.train(fx, fz, fy)); blindPendingMeasured = measure;
                         }
                     }
                     if (shared) {
@@ -772,7 +777,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                         }
                     } else lm = gm != null ? gm.train(xw, as, ys) : mo.train(xw, as, ys);
                     if (gMo.check(lm, gm)) lm = (float) eM;   // this step blew up: the brain went back to its last good copy
-                    if (useBlind && gm == null) { lb = bl.train(xs, zs, ys); if (gBl.check(lb, null)) lb = (float) eB; blindGot = true; viewsB += B; }
+                    if (useBlind && gm == null) { lb = bl.train(xs, zs, ys); if (gBl.check(lb, null)) lb = (float) eB; blindGot = measure; viewsB += B; }
                     viewsM += Bt;
                 }
                 catch (Exception e) { blindExec.shutdownNow(); return; }   // brain was shut down (size switch / leaving the screen)
@@ -783,17 +788,19 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     float[] t = EgoWarp.warp(xs[b], mo.S, focal, as[b], calib.signs()); nc++;
                     for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k], et = t[k] - ys[b][k]; lc += e * e; lt += et * et; } }
                 if (nc > 0) { lc /= nc * (double) xs[0].length; lt /= nc * (double) xs[0].length; } else { lc = eC; lt = eT; }
-                eT = eT == 0 ? lt : eT + 0.02 * (lt - eT);
+                if (measure) eT = eT == 0 ? lt : eT + 0.08 * (lt - eT);
                 // keep checking which way the gyroscope's axes map onto the image (a couple of moments per step: cheap)
                 for (int b = B - 1; b >= Math.max(0, B - 2); b--)   // the newest moments (the first ones may be replayed from long-term memory)
                     if (calib.add(xs[b], as[b], ys[b], mo.S, focal) || (calib.settled() && !calSaved)) {
                         getPreferences(MODE_PRIVATE).edit().putInt("signs", calib.signs()).apply(); calSaved = calib.settled(); }
-                double al = steps - s0 < 30 && eC == 0 ? 0.3 : 0.02;
-                if (eC == 0) { eC = lc; eB = lb; eM = lm; }
-                eC += al * (lc - eC); if (blindGot) eB += al * (lb - eB); eM += al * (lm - eM);
+                if (measure) {   // fresh moments only: every curve scored on the same views (a quarter of the steps: 4× the weight)
+                    double al = 0.08;
+                    if (eC == 0) { eC = lc; eB = lb; eM = lm; }
+                    eC += al * (lc - eC); if (blindGot) eB += al * (lb - eB); eM += al * (lm - eM);
+                } else if (blindGot) eB += 0.08 * (lb - eB);   // a measured blind step that finished late
                 steps++;
                 msg = null;
-                if (steps % 10 == 0 || nowMs - lastHist > 2000) {
+                if (measure && (steps % 40 == 1 || nowMs - lastHist > 2000)) {
                     lastHist = nowMs;
                     hC = append(hC, (float) eC); hB = append(hB, (float) eB); hM = append(hM, (float) eM);
                 }

@@ -255,6 +255,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
             boolean trained = false;
             if (!paused && avail > 40) {
                 float[][] xs = new float[B][], ys = new float[B][], as = new float[B][], plain = new float[B][]; int got = 0;   // plain: the view as seen (for the copying curve)
+                final boolean measure = steps % 4 == 0;
                 Reservoir mem = memory;
                 if (mem != null) {
                     // every new moment is offered once to long-term memory (once its view 0.2 s later has arrived)
@@ -265,8 +266,11 @@ final class LearnView extends JPanel implements Webcam.Listener {
                         offered = i;
                         if (xb != null && yb != null) mem.offer(xb, zero, yb);
                     }
-                    // a share of the batch replayed from long-term memory, the rest from the last half minute
-                    for (int q = mem.share(B); got < q; ) {
+                    // a share of the batch replayed from long-term memory, the rest from the last half minute. Every 4th
+                    // batch is all fresh moments and only those are measured, so the brain and copy curves are scored
+                    // on exactly the same moments (replayed ones were stored already pushed, so copying can't be scored
+                    // on them); the other batches replay a third, which keeps the overall replay share at a quarter.
+                    for (int q = measure || mem.share(B) == 0 ? 0 : Math.round(B / 3f); got < q; ) {
                         byte[][] m = mem.sample(new float[Brain.A]); if (m == null) break;
                         xs[got] = Colour.toF(m[0], br.S); ys[got] = Colour.toF(m[1], br.S); as[got] = zero; got++;
                     }
@@ -281,12 +285,15 @@ final class LearnView extends JPanel implements Webcam.Listener {
                 if (got == B) {
                     float lb;
                     try { lb = gb != null ? gb.train(xs, as, ys) : br.train(xs, as, ys); if (guard.check(lb, gb)) lb = (float) eB; } catch (RuntimeException e) { return; }
-                    double lc = 0; int nc = 0;   // copying the view as seen (not the pushed one): the no-learning baseline
-                    for (int b = 0; b < B; b++) { if (plain[b] == null) continue; nc++; for (int k = 0; k < xs[b].length; k++) { double e = plain[b][k] - ys[b][k]; lc += e * e; } }
-                    lc = nc == 0 ? eC : lc / (nc * (double) xs[0].length);
-                    double al = eC == 0 ? 1 : steps - s0 < 30 ? 0.3 : 0.02;
-                    eC += al * (lc - eC); eB += al * (lb - eB); steps++; trained = true; msg = null;
-                    if (steps % 10 == 0 || now - lastHist > 2000) { lastHist = now; hC = append(hC, (float) eC); hB = append(hB, (float) eB); }
+                    if (measure) {   // fresh moments only: both curves scored on the same views
+                        double lc = 0; int nc = 0;   // copying the view as seen (not the pushed one): the no-learning baseline
+                        for (int b = 0; b < B; b++) { if (plain[b] == null) continue; nc++; for (int k = 0; k < xs[b].length; k++) { double e = plain[b][k] - ys[b][k]; lc += e * e; } }
+                        lc = nc == 0 ? eC : lc / (nc * (double) xs[0].length);
+                        double al = eC == 0 ? 1 : steps - s0 < 120 ? 0.3 : 0.08;   // a quarter of the steps: 4× the weight
+                        eC += al * (lc - eC); eB += al * (lb - eB);
+                    }
+                    steps++; trained = true; msg = null;
+                    if (measure && (steps % 40 == 1 || now - lastHist > 2000)) { lastHist = now; hC = append(hC, (float) eC); hB = append(hB, (float) eB); }
                 }
             }
             if (!trained) {
