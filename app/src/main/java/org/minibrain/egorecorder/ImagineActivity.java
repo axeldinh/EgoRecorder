@@ -152,6 +152,7 @@ public class ImagineActivity extends Activity implements SensorEventListener {
     private void loadBrain() {
         android.content.SharedPreferences p = getSharedPreferences("LearnActivity", MODE_PRIVATE);
         int ri = Math.min(Brain.RES.length - 1, p.getInt("res", 0)), wi = Math.min(Brain.WIDTHS.length - 1, p.getInt("width", 1));
+        focal = p.getFloat("focal", 0.75f * 4 / 3); signs = p.getInt("signs", EgoWarp.DEFAULT_SIGNS);
         File f = new File(getFilesDir(), "brain_motion_r" + ri + "_w" + wi + ".bin");
         brain = new Brain(ri, wi, 1, 1); S = brain.S;
         boolean ok = false;
@@ -159,6 +160,10 @@ public class ImagineActivity extends Activity implements SensorEventListener {
         brainInfo = String.format(Locale.US, "%s %s brain, %,d learning steps", Brain.RES_NAMES[ri], Brain.WIDTH_NAMES[wi], ok ? brain.steps() : 0);
         if (!ok || brain.steps() < 300) brainInfo += ". It has barely learned yet: let it learn on the Learn screen for a few minutes first";
     }
+
+    /** the Learn screen's turn correction: the brain learned to predict from the view already turned by the gyroscope */
+    private float focal = 1f; private int signs = EgoWarp.DEFAULT_SIGNS;
+    private float[] step(float[] x, float[] a) { return brain.predict(EgoWarp.warp(x, S, focal, a, signs), a); }
 
     /** gravity in g, as the brain saw it while learning */
     private float[] gravity() { return new float[]{grav[0] / 9.81f, grav[1] / 9.81f, grav[2] / 9.81f}; }
@@ -172,7 +177,7 @@ public class ImagineActivity extends Activity implements SensorEventListener {
             a[0] = (float) (pitch / n * 4);      // rotation about the phone's x axis: + = looking up
             a[1] = (float) (-yaw / n * 4);       // rotation about the phone's y axis: + = turning left
             a[3] = g[0]; a[4] = g[1]; a[5] = g[2];
-            x = brain.predict(x, a);
+            x = step(x, a);
             for (int k = 0; k < x.length; k++) x[k] = Math.max(0, Math.min(1, x[k]));
         }
         return x;
@@ -204,7 +209,7 @@ public class ImagineActivity extends Activity implements SensorEventListener {
                 wp = 0.8 * wp + rnd.nextGaussian() * 0.10 - 0.15 * Pt; wp = Math.max(-0.4, Math.min(0.4, wp));
                 double dy = wy * 0.2, dp = wp * 0.2; Y += dy; Pt += dp;
                 float[] a = new float[Brain.A]; a[0] = (float) (dp * 4); a[1] = (float) (-dy * 4); a[3] = g[0]; a[4] = g[1]; a[5] = g[2];
-                float[] x = brain.predict(fr[s - 1], a); for (int k = 0; k < x.length; k++) x[k] = Math.max(0, Math.min(1, x[k]));
+                float[] x = step(fr[s - 1], a); for (int k = 0; k < x.length; k++) x[k] = Math.max(0, Math.min(1, x[k]));
                 fr[s] = x; py[s] = (float) Y; pp[s] = (float) Pt;
                 if (s % 5 == 0) { final int pc = 100 * s / DREAM_STEPS; runOnUiThread(() -> actionBtn.setText("Dreaming… " + pc + "%")); }
             }
