@@ -43,10 +43,11 @@ static MPSGraphTensor *conv(MPSGraph *g, MPSGraphTensor *P, MPSGraphTensor *x, C
     return [g additionWithPrimaryTensor:[g convolution2DWithSourceTensor:x weightsTensor:w descriptor:d name:nil] secondaryTensor:b name:nil];
 }
 static MPSGraphTensor *relu(MPSGraph *g, MPSGraphTensor *x) { return [g reLUWithTensor:x name:nil]; }
-/** nearest ×2 enlargement as a broadcast (exactly Brain.upS) */
+/** nearest ×2 enlargement (exactly Brain.upS), as a multiplication by ones that broadcasts: unlike broadcastTensor,
+ *  multiplication has a gradient in MPSGraph (summing the four copies back, like Brain.upBack) */
 static MPSGraphTensor *up2(MPSGraph *g, MPSGraphTensor *x, int Bc, int C, int H) {
     MPSGraphTensor *r = [g reshapeTensor:x withShape:@[@(Bc), @(C), @(H), @1, @(H), @1] name:nil];
-    r = [g broadcastTensor:r toShape:@[@(Bc), @(C), @(H), @2, @(H), @2] name:nil];
+    r = [g multiplicationWithPrimaryTensor:r secondaryTensor:[g constantWithScalar:1.0 shape:@[@1, @1, @1, @2, @1, @2] dataType:MPSDataTypeFloat32] name:nil];
     return [g reshapeTensor:r withShape:@[@(Bc), @(C), @(2 * H), @(2 * H)] name:nil];
 }
 /** Brain.Pass.forward for a batch */
