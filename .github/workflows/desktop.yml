@@ -39,7 +39,6 @@ jobs:
         include:
           - { os: windows-latest, natives: natives-windows, asset: MiniBrain-Windows.zip }
           - { os: macos-latest, natives: natives-macos-arm64, asset: MiniBrain-macOS-AppleSilicon.dmg }
-          - { os: macos-15-intel, natives: natives-macos, asset: MiniBrain-macOS-Intel.dmg }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +99,6 @@ jobs:
           name: MiniBrain for Windows and macOS (latest build)
           body: |
             Windows: download MiniBrain-Windows.zip, unzip it, open the MiniBrain folder and run MiniBrain.exe. If Windows SmartScreen warns, choose "More info" → "Run anyway" (the app isn't signed).
-            Mac: download the .dmg for your Mac (Apple Silicon = M1/M2/M3/M4, otherwise Intel), drag MiniBrain to Applications. The app isn't notarised by Apple, so the first time macOS says it "could not verify" it: click Done, then open System Settings → Privacy & Security, scroll down to "MiniBrain was blocked" and click Open Anyway (confirm with your password). Or, in Terminal: xattr -dr com.apple.quarantine /Applications/MiniBrain.app. Allow camera access when asked.
+            Mac (Apple Silicon: M1/M2/M3/M4): download MiniBrain-macOS-AppleSilicon.dmg, drag MiniBrain to Applications. The app isn't notarised by Apple, so the first time macOS says it "could not verify" it: click Done, then open System Settings → Privacy & Security, scroll down to "MiniBrain was blocked" and click Open Anyway (confirm with your password). Or, in Terminal: xattr -dr com.apple.quarantine /Applications/MiniBrain.app. Allow camera access when asked.
           files: dist/*
           make_latest: false
