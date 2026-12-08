@@ -24,9 +24,15 @@ typedef struct { int off, bOff, ci, co, st; } ConvD;
 static int S, K, A_, B_, L_, nP, nConv; static ConvD *convs = NULL; static int fOffG, fOffGb, fOffB, fOffBb, fC2;
 // (one brain at a time: the app trains one Learn brain; create() replaces the layout)
 
+// every parameter slice taken while building the training graph (offset, length, tensor): gradients are asked for each
+// slice and joined back in order (asking MPSGraph for the gradient of the whole flat vector only kept the last slices')
+#define MAXSL 64
+static int slOff[MAXSL], slLen[MAXSL], nSl = 0; static MPSGraphTensor *slT[MAXSL]; static BOOL recording = NO;
 static MPSGraphTensor *slice(MPSGraph *g, MPSGraphTensor *P, int off, int len, NSArray<NSNumber *> *shape) {
     MPSGraphTensor *t = [g sliceTensor:P dimension:0 start:off length:len name:nil];
-    return [g reshapeTensor:t withShape:shape name:nil];
+    t = [g reshapeTensor:t withShape:shape name:nil];
+    if (recording && nSl < MAXSL) { slOff[nSl] = off; slLen[nSl] = len; slT[nSl] = t; nSl++; }
+    return t;
 }
 static MPSGraphTensor *conv(MPSGraph *g, MPSGraphTensor *P, MPSGraphTensor *x, ConvD c) {
     MPSGraphConvolution2DOpDescriptor *d = [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:c.st strideInY:c.st
@@ -79,11 +85,30 @@ static MBrain *build(id<MTLDevice> dev) {
     m.X = [g placeholderWithShape:@[@(B_), @(K), @(S), @(S)] dataType:f32 name:@"X"]; m.Y = [g placeholderWithShape:@[@(B_), @(K), @(S), @(S)] dataType:f32 name:@"Y"];
     m.A = [g placeholderWithShape:@[@(B_), @(A_)] dataType:f32 name:@"A"];
     m.LR = [g placeholderWithShape:@[@1] dataType:f32 name:@"lr"]; m.C1 = [g placeholderWithShape:@[@1] dataType:f32 name:@"c1"]; m.C2 = [g placeholderWithShape:@[@1] dataType:f32 name:@"c2"];
+    nSl = 0; recording = YES;
     MPSGraphTensor *out = forward(g, m.P, m.X, m.A, B_);
+    recording = NO;
     MPSGraphTensor *e = [g subtractionWithPrimaryTensor:out secondaryTensor:m.Y name:nil];
     // mean over everything = mean over the batch of each view's mean squared error (Brain.train)
     m.loss = [g reshapeTensor:[g meanOfTensor:[g squareWithTensor:e name:nil] axes:@[@0, @1, @2, @3] name:nil] withShape:@[@1] name:nil];
-    m.dP = [g gradientForPrimaryTensor:m.loss withTensors:@[m.P] name:nil][m.P];
+    {
+        NSMutableArray<MPSGraphTensor *> *ts = [NSMutableArray array]; for (int i = 0; i < nSl; i++) [ts addObject:slT[i]];
+        NSDictionary<MPSGraphTensor *, MPSGraphTensor *> *gr = [g gradientForPrimaryTensor:m.loss withTensors:ts name:nil];
+        // join the slices' gradients in parameter order (they tile 0..nP exactly)
+        int order[MAXSL]; for (int i = 0; i < nSl; i++) order[i] = i;
+        for (int i = 1; i < nSl; i++) for (int j = i; j > 0 && slOff[order[j]] < slOff[order[j - 1]]; j--) { int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
+        NSMutableArray<MPSGraphTensor *> *parts = [NSMutableArray array]; int at = 0;
+        for (int i = 0; i < nSl; i++) {
+            int q = order[i];
+            if (slOff[q] != at) return nil;   // layout not tiled as expected
+            MPSGraphTensor *gq = gr[slT[q]];
+            if (gq == nil) gq = [g constantWithScalar:0.0 shape:@[@(slLen[q])] dataType:f32];
+            [parts addObject:[g reshapeTensor:gq withShape:@[@(slLen[q])] name:nil]];
+            at += slLen[q];
+        }
+        if (at != nP) return nil;
+        m.dP = [g concatTensors:parts dimension:0 name:nil];
+    }
     MPSGraphTensor *b1 = [g constantWithScalar:0.9 dataType:f32], *b2 = [g constantWithScalar:0.999 dataType:f32];
     MPSGraphTensor *one = [g constantWithScalar:1.0 dataType:f32], *eps = [g constantWithScalar:1e-8 dataType:f32];
     m.M2 = [g additionWithPrimaryTensor:[g multiplicationWithPrimaryTensor:m.M secondaryTensor:b1 name:nil]
@@ -136,7 +161,7 @@ JNIEXPORT jlong JNICALL Java_org_minibrain_egorecorder_MetalBrain_create(JNIEnv 
         jint *fm = (*env)->GetIntArrayElements(env, jfilm, NULL);
         fOffG = fm[0]; fOffGb = fm[1]; fOffB = fm[2]; fOffBb = fm[3]; fC2 = fm[4];
         (*env)->ReleaseIntArrayElements(env, jfilm, fm, JNI_ABORT);
-        MBrain *m = build(dev);
+        MBrain *m = build(dev); if (m == nil) return 0;
         return (jlong) (intptr_t) CFBridgingRetain(m);
     }
 }
