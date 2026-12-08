@@ -583,9 +583,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
         dlg.show(); dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(false);
         final int ri0 = resIdx, wi0 = widthIdx;
         new Thread(() -> {
-            StringBuilder sb = new StringBuilder("views/s  tiled · simple · texture (GPU) · CPU\n\n");
+            StringBuilder sb = new StringBuilder("views/s  tiled · simple · texture (GPU) · CPU · both\n(both = GPU and processor together, used when the blind twin is off)\n\n");
             final String[] prof = new String[1];
             java.util.List<String> cpuWins = new java.util.ArrayList<>();
+            double bestGain = 0;
             java.util.LinkedHashSet<String> cfgs = new java.util.LinkedHashSet<>();
             for (int w = 0; w < Brain.WIDTHS.length; w++) cfgs.add(ri0 + "," + w);
             for (int r = 0; r < Brain.RES.length; r++) cfgs.add(r + "," + wi0);
@@ -602,7 +603,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 if (k.best >= 0) ed.putString("kern_r" + ri + "_w" + wi, GpuBrain.KIND_NAMES[k.best]).remove("batch_r" + ri + "_w" + wi);
                 ed.apply();
                 if (cpu > 1.1 * gpuBest) cpuWins.add(Brain.RES_NAMES[ri] + " " + Brain.WIDTH_NAMES[wi]);
-                sb.append(String.format(Locale.US, "%-6s %-5s %4.0f · %4.0f · %4.0f · %4.0f%n", Brain.RES_NAMES[ri], Brain.WIDTH_NAMES[wi], k.sps[0], k.sps[1], k.sps[2], cpu));
+                // both together: the processor's share sized from the two speeds, as learning would settle on it
+                double both = k.best >= 0 ? LearnGpuSetup.benchShared(br, B, k.best, (int) Math.max(1, Math.round(B * cpu / Math.max(1, gpuBest)))) : 0;
+                if (both > 0) bestGain = Math.max(bestGain, both / Math.max(gpuBest, cpu));
+                sb.append(String.format(Locale.US, "%-6s %-5s %4.0f · %4.0f · %4.0f · %4.0f · %4.0f%n", Brain.RES_NAMES[ri], Brain.WIDTH_NAMES[wi], k.sps[0], k.sps[1], k.sps[2], cpu, both));
                 for (int q = 0; q < 3; q++) if (k.err[q] != null && k.sps[q] == 0) {
                     String m = k.err[q]; sb.append("   ").append(GpuBrain.KIND_NAMES[q]).append(": ").append(m.length() > 60 ? m.substring(0, 60) + "…" : m).append('\n'); }
                 if (ri == ri0 && wi == wi0 && k.best >= 0) prof[0] = LearnGpuSetup.profile(br, B, k.best);
@@ -612,6 +616,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             sb.append("\nThe app now uses the fastest GPU kernels for each size.\n");
             if (!cpuWins.isEmpty()) sb.append("The processor is faster for ").append(String.join(", ", cpuWins))
                     .append(".\n");
+            if (bestGain > 0) sb.append(String.format(Locale.US, "Together they learn up to %.1f× as fast as the faster of the two alone.%n", bestGain));
             sb.append("With the blind twin off, the GPU and the processor learn together on every size (each takes a share of every batch). With it on, the twin uses the processor, so a size learns on the processor only where it is over twice as fast as the GPU.\n");
             if (prof[0] != null) sb.append("\nWhere the GPU time goes (").append(Brain.RES_NAMES[ri0]).append(" ").append(Brain.WIDTH_NAMES[wi0]).append("):\n").append(prof[0]);
             final String txt = sb.toString();
