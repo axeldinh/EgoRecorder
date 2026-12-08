@@ -36,4 +36,5 @@ The same brains, learning live from the computer's camera (download from the **d
 - **Objects**: hold the Teach button (or Space) while turning a thing in front of the camera, name it; it then recognises it from other sides. Same method and file format as the phone.
 - Engines: native C convolutions on every platform; on Windows the whole learning step can run on the graphics card (OpenGL 4.3 compute, the same shaders as the phone, checked against the processor engine at start-up and in CI). Macs have no OpenGL compute shaders, so they use the processor.
 - Brains and taught objects are kept in `~/MiniBrain`. No camera? It shows a practice scene instead.
+- Mac: the app isn't notarised by Apple (that needs a paid developer account), so the first time macOS says it "could not verify" it. Click Done, then System Settings → Privacy & Security → "Open Anyway", or run `xattr -dr com.apple.quarantine /Applications/MiniBrain.app`.
 - Java 21 + Swing, packaged with jpackage by `.github/workflows/desktop.yml` (no Java install needed).

@@ -87,7 +87,7 @@ public final class WorldBrain {
             float[] d = proj.bwd(P, g, e[L], G, dz);
             for (int k = L; k >= 1; k--) { Brain.reluBack(d, e[k]); d = down[k].bwd(P, g, e[k - 1], hs(k - 1), d); }
             Brain.reluBack(d, e[0]);
-            cin.bwd(P, g, x, S, d);
+            cin.bwdWeights(P, g, x, S, d);
         }
     }
 
