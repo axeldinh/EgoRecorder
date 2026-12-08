@@ -59,8 +59,8 @@ import java.util.Random;
 
 /**
  * Objects: teach the phone a thing by holding the button while you move around it; it then recognises it from
- * other sides. By default it looks at the reticle (the centre half of the view); with "Paint" you colour the thing in
- * instead, and that mask follows it as you move (ObjectMask): teaching stores, and recognition looks at, only what is
+ * other sides. By default it looks at the reticle (the centre half of the view); colour the thing in with your finger
+ * on the picture instead, and that mask follows it as you move (ObjectMask): teaching stores, and recognition looks at, only what is
  * inside the mask, cut out around it (on synthetic cluttered scenes: 28% instead of 15%, tests/src/ObjectMaskTest.java). Meanwhile it keeps learning, without labels, that views seen close together in time belong together
  * (temporal contiguity), which is how it builds descriptions that stay stable across viewpoints.
  */
@@ -72,7 +72,7 @@ public class ObjectsActivity extends Activity {
     private Overlay overlay;
     private TextView status;
     private LinearLayout shelf;
-    private Button teachBtn, regionsBtn, learnBtn, paintBtn, notBtn, clearBtn;
+    private Button teachBtn, regionsBtn, learnBtn, notBtn, clearBtn;
     private Button[] resBtns = new Button[2];
 
     private CameraManager camMgr; private CameraDevice camera; private CameraCaptureSession session; private ImageReader reader;
@@ -99,11 +99,13 @@ public class ObjectsActivity extends Activity {
     private final List<Obj> objects = new ArrayList<>();
     private final List<byte[]> pending = new ArrayList<>();
 
-    static final class Snap { String label = "", detail = ""; float score; int[] regions; float[] heard; int K = 5; long steps; double sps; String msg = "Point at something and hold the button to teach it, or Paint it first."; }
+    static final class Snap { String label = "", detail = ""; float score; int[] regions; float[] heard; int K = 5; long steps; double sps; String msg = null; }
 
     // ---- the chosen object (ObjectMask): painted on the overlay, followed on the camera thread; guarded by itself
     private final ObjectMask om = new ObjectMask();
-    private volatile int paintMode = 0;          // 0 off, 1 paint the object, 2 paint "not this"
+    private volatile boolean erasing = false;    // the finger paints "not this" instead of the thing
+    private volatile boolean hasMask = false;    // something is painted (the buttons follow it)
+    private volatile int droppedViews = 0;       // views skipped while teaching because the mask was lost
     private volatile float[] lastGrey;           // the latest view at the mask's grid, for painting
     /** the latest view with the mask that goes with it (mask null: none chosen) */
     static final class Chosen { byte[] frame; int n; boolean[] mask; boolean lost; }
@@ -140,8 +142,8 @@ public class ObjectsActivity extends Activity {
         teachBtn = pill("Hold to teach"); teachBtn.setTextSize(16);
         GradientDrawable tg = new GradientDrawable(); tg.setCornerRadius(60); tg.setColor(0xFFE0245E); teachBtn.setBackground(tg);
         teachBtn.setOnTouchListener((v, e) -> {
-            if (e.getAction() == MotionEvent.ACTION_DOWN) { synchronized (objLock) { pending.clear(); } teaching = true; teachBtn.setText("Move around it…"); }
-            else if (e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) { teaching = false; teachBtn.setText("Hold to teach"); askName(); }
+            if (e.getAction() == MotionEvent.ACTION_DOWN) { synchronized (objLock) { pending.clear(); } droppedViews = 0; setErase(false); teaching = true; teachBtn.setText("Move around it…"); }
+            else if (e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) { teaching = false; teachBtn.setText(teachText()); askName(); }
             return true; });
         regionsBtn = pill("Regions: off"); regionsBtn.setOnClickListener(v -> { showRegions = !showRegions; regionsBtn.setText(showRegions ? "Regions: on" : "Regions: off"); });
         learnBtn = pill("Learning: on"); learnBtn.setOnClickListener(v -> { learning = !learning; learnBtn.setText(learning ? "Learning: on" : "Learning: off"); });
@@ -150,14 +152,12 @@ public class ObjectsActivity extends Activity {
         bottom.addView(learnBtn, new LinearLayout.LayoutParams(0, 150, 1));
         root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout row2 = new LinearLayout(this); row2.setPadding(16, 0, 16, 12);
-        paintBtn = pill("Paint: off"); notBtn = pill("Not this"); clearBtn = pill("Clear mask");
-        paintBtn.setOnClickListener(v -> setPaint(paintMode == 1 ? 0 : 1));
-        notBtn.setOnClickListener(v -> setPaint(paintMode == 2 ? 0 : 2));
-        clearBtn.setOnClickListener(v -> { synchronized (om) { om.clear(); } setPaint(0); });
-        row2.addView(paintBtn, new LinearLayout.LayoutParams(0, 120, 1.3f));
-        row2.addView(notBtn, new LinearLayout.LayoutParams(0, 120, 1));
+        notBtn = pill("Erase: off"); clearBtn = pill("Clear mask");
+        notBtn.setOnClickListener(v -> setErase(!erasing));
+        clearBtn.setOnClickListener(v -> { synchronized (om) { om.clear(); } chosen = new Chosen(); setErase(false); markMask(false); });
+        row2.addView(notBtn, new LinearLayout.LayoutParams(0, 120, 1)); row2.setVisibility(View.GONE);
         row2.addView(clearBtn, new LinearLayout.LayoutParams(0, 120, 1));
-        root.addView(row2, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(row2, new LinearLayout.LayoutParams(-1, -2)); maskRow = row2;
         root.addView(Nav.bar(this, 1), new LinearLayout.LayoutParams(-1, -2));
         setContentView(root);
 
@@ -167,25 +167,33 @@ public class ObjectsActivity extends Activity {
         loadObjects(); refreshShelf();
     }
 
-    /** 0: off, 1: painting the object, 2: painting "not this" (both on the overlay, over the analysed square) */
-    private void setPaint(int mode) {
-        paintMode = mode;
-        paintBtn.setText(mode == 1 ? "Paint: on" : "Paint: off");
-        GradientDrawable a = new GradientDrawable(); a.setCornerRadius(60); a.setColor(mode == 1 ? 0xFF3BE37F : 0xFF22302A); paintBtn.setBackground(a); paintBtn.setTextColor(mode == 1 ? 0xFF062014 : Color.WHITE);
-        GradientDrawable b = new GradientDrawable(); b.setCornerRadius(60); b.setColor(mode == 2 ? 0xFFFF4FA3 : 0xFF22302A); notBtn.setBackground(b);
+    private LinearLayout maskRow;
+    private String teachText() { return hasMask ? "Hold to teach the painted thing" : "Hold to teach"; }
+    /** "Erase" on: the finger paints what isn't part of the thing */
+    private void setErase(boolean on) {
+        erasing = on; runOnUiThread(() -> { notBtn.setText(on ? "Erase: on" : "Erase: off");
+            GradientDrawable b = new GradientDrawable(); b.setCornerRadius(60); b.setColor(on ? 0xFFFF4FA3 : 0xFF22302A); notBtn.setBackground(b); });
         overlay.postInvalidate();
     }
-    /** a finger at (x, y) on the overlay paints with a brush ~2 cells wide (of 32 across the square) */
+    /** the mask buttons only show once something is painted, and Teach says what it will store */
+    private void markMask(boolean has) {
+        if (has == hasMask) return; hasMask = has;
+        runOnUiThread(() -> { maskRow.setVisibility(has ? View.VISIBLE : View.GONE); if (!teaching) teachBtn.setText(teachText()); });
+        if (!has) setErase(false);
+    }
+    /** a finger on the picture paints with a brush ~2 cells wide (of 32 across the square); with Erase on, "not this" */
     private boolean onPaintTouch(MotionEvent e) {
-        int mode = paintMode; if (mode == 0) return false;
+        if (teaching) return false;
+        boolean erase = erasing && hasMask;
         float W = overlay.getWidth(), top = (overlay.getHeight() - W) / 2; float[] g = lastGrey; if (g == null || W <= 0) return true;
+        if (e.getAction() == MotionEvent.ACTION_DOWN && (e.getY() < top || e.getY() > top + W)) return false;   // outside the analysed square
         boolean[] p = new boolean[ObjectMask.N * ObjectMask.N];
         for (int h = 0; h <= e.getHistorySize(); h++) {
             float x = h < e.getHistorySize() ? e.getHistoricalX(h) : e.getX(), y = h < e.getHistorySize() ? e.getHistoricalY(h) : e.getY();
             ObjectMask.brush(p, x / W * ObjectMask.N, (y - top) / W * ObjectMask.N, 1.8f);
         }
-        synchronized (om) { om.paint(p, g, mode == 1); }
-        overlay.postInvalidate();
+        boolean has; synchronized (om) { om.paint(p, g, !erase); has = om.mask() != null; }
+        markMask(has); overlay.postInvalidate();
         return true;
     }
 
@@ -200,7 +208,7 @@ public class ObjectsActivity extends Activity {
 
     private void askName() {
         final List<byte[]> views; synchronized (objLock) { views = new ArrayList<>(pending); pending.clear(); }
-        if (views.size() < 3) { Toast("Hold the button a bit longer while pointing at the object."); return; }
+        if (views.size() < 3) { Toast(droppedViews > views.size() ? "The mask lost the thing, so almost nothing was stored. Paint it again (or Clear mask) and move more slowly." : "Hold the button a bit longer while pointing at the object."); return; }
         final EditText in = new EditText(this); in.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         in.setHint("e.g. mug");
         new AlertDialog.Builder(this).setTitle("What is it? (" + views.size() + " views)").setView(in)
@@ -358,12 +366,13 @@ public class ObjectsActivity extends Activity {
             float[] g = ObjectMask.grey(f, n); lastGrey = g;
             Chosen ch = new Chosen(); ch.frame = f; ch.n = n;
             synchronized (om) { om.track(g); boolean[] mk = om.mask(); ch.mask = mk == null ? null : mk.clone(); ch.lost = om.lost; }
-            chosen = ch;
+            chosen = ch; markMask(ch.mask != null);
             long now = SystemClock.elapsedRealtime();
             if (teaching && now - lastTeach > 100) {
                 byte[] c = ch.mask == null ? cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM)   // the reticle: centre half of the square
                         : ch.lost ? null : ObjectMask.cutout(f, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null);   // only the chosen thing
                 if (c != null) { lastTeach = now; synchronized (objLock) { if (pending.size() < 120) pending.add(c); } }
+                else { lastTeach = now; droppedViews++; }
             }
         } finally { im.close(); }
     }
@@ -395,7 +404,9 @@ public class ObjectsActivity extends Activity {
         int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
         R = 2 * WorldBrain.RES[resIdx];
         synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
-        shared = SharedSight.load(getFilesDir(), "brain_motion_");   // what the Learn screen has learned (null if nothing yet)
+        // the brain the Learn screen is set to (same Detail and Brain size; null if it was never saved)
+        android.content.SharedPreferences lp = getSharedPreferences(LearnActivity.class.getSimpleName(), MODE_PRIVATE);
+        shared = SharedSight.load(getFilesDir(), "brain_motion_", lp.getInt("res", 0), lp.getInt("width", 1));
         brain = new WorldBrain(resIdx, 1, 5, threads);
         File f = brainFile();
         if (f.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) { brain.load(in); } catch (Exception ignored) { }
@@ -503,9 +514,9 @@ public class ObjectsActivity extends Activity {
                             String.format(Locale.US, " · hearing: matches sights to sounds %.1f× better than chance", ah.lastAcc * BA);
                     double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
                     Chosen cs = chosen;
-                    s.msg = teaching ? (cs.mask != null && cs.lost ? "Lost it — move back slowly so the mask finds it again" : "Teaching: " + pending.size() + " views — move slowly around it")
-                            : paintMode == 1 ? "Colour the thing in with your finger" : paintMode == 2 ? "Paint over what isn't part of it"
-                            : cs.mask != null && cs.lost ? "Lost the painted thing — point back at it, or Clear mask" : null;
+                    s.msg = teaching ? (cs.mask != null && cs.lost ? "Lost it — nothing is stored until the mask finds it again" : "Teaching: " + pending.size() + " views — move slowly around it")
+                            : cs.mask != null && cs.lost ? "Lost the painted thing — point back at it, paint it again, or Clear mask"
+                            : erasing ? "Erase is on: rub out what isn't part of it" : null;
                     snap = s; overlay.postInvalidate();
                     runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s · %s engine%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, NativeConv.OK ? "native" : "Java",
                             (learning ? " · learning from what you look at" : " · learning paused") + hearing + sharedNote())));
@@ -570,7 +581,13 @@ public class ObjectsActivity extends Activity {
                 p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(4 * d); p.setColor(teaching ? 0xFFE0245E : known ? 0xFF3BE37F : 0xCCFFFFFF);
                 cv.drawRoundRect(r, 18 * d, 18 * d, p);
             }
-            if (paintMode != 0) { p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.5f * d); p.setColor(paintMode == 1 ? 0x993BE37F : 0x99FF4FA3); cv.drawRect(0, top, W, top + W, p); }
+            if (erasing) { p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.5f * d); p.setColor(0x99FF4FA3); cv.drawRect(0, top, W, top + W, p); }
+            if (!teaching && !(ch.mask != null && ch.lost)) {   // what to do next, above the square
+                String[] steps = ch.mask == null ? new String[]{"① Paint it with your finger, or just use the square", "② Hold Teach and move around it  ·  ③ Name it"}
+                        : new String[]{"① Painted ✓ — touch it up, or Erase what spilled", "② Hold Teach and move around it  ·  ③ Name it"};
+                p.setStyle(Paint.Style.FILL); p.setTextSize(12 * d); p.setColor(0xFFCFE3D6);
+                for (int i = 0; i < steps.length; i++) cv.drawText(steps[i], 10 * d, Math.max(16 * d, top - (steps.length - i) * 16 * d + 4 * d), p);
+            }
             p.setStyle(Paint.Style.FILL);
             String big = teaching ? "Teaching…" : s.label;
             if (big.length() > 0) { p.setTextSize(26 * d); p.setFakeBoldText(true); float tw = p.measureText(big);
