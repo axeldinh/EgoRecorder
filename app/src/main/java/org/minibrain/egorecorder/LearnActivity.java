@@ -103,13 +103,16 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private Thread trainer;
     private volatile boolean training = false, paused = false;
     private final Random rnd = new Random();
+    /** turn correction: focal length (in units of the view's side) and which way the gyroscope's axes map onto the image */
+    private volatile float focal = 0.75f;
+    private EgoWarp.Calib calib;
 
     // shared with the dashboard (written by the trainer thread)
     static final class Snap {
         float[] now, imagined, surprise, filters; int[] moving; int S, C1;
         long steps; double sps; long frames; int batch = 1; int res, width; boolean blindOn = true;
         float[] hCopy = new float[0], hBlind = new float[0], hMotion = new float[0];
-        double eCopy, eBlind, eMotion; String engine = ""; String msg = "Point the camera around and move. Learning starts after a few seconds.";
+        double eCopy, eBlind, eMotion, eTurn; boolean calSettled; String engine = ""; String msg = "Point the camera around and move. Learning starts after a few seconds.";
     }
     private volatile Snap snap = new Snap();
 
@@ -260,6 +263,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
             sensorOrientation = so == null ? 90 : so;
             StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             Size ys = pick(map.getOutputSizes(ImageFormat.YUV_420_888), 640, 480);
+            focal = focalOf(ch, ys);
+            getPreferences(MODE_PRIVATE).edit().putFloat("focal", focal).apply();
             reader = ImageReader.newInstance(ys.getWidth(), ys.getHeight(), ImageFormat.YUV_420_888, 4);
             reader.setOnImageAvailableListener(this::onImage, camHandler);
             final CameraCharacteristics chf = ch;
@@ -270,6 +275,20 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 public void onError(CameraDevice d, int e) { d.close(); camera = null; }
             }, camHandler);
         } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+    }
+
+    /** Focal length in units of the centre square's side (the brain's view), from the lens calibration or the lens and sensor sizes. */
+    static float focalOf(CameraCharacteristics ch, Size ys) {
+        int W = ys.getWidth(), side = Math.min(W, ys.getHeight());
+        try {
+            float[] in = ch.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION);
+            android.graphics.Rect act = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            if (in != null && act != null && in[0] > 0 && act.width() > 0) { float f = in[0] * W / act.width() / side; if (f > 0.3f && f < 3f) return f; }
+            float[] fl = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            android.util.SizeF ph = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            if (fl != null && fl.length > 0 && ph != null && ph.getWidth() > 0) { float f = fl[0] / ph.getWidth() * W / side; if (f > 0.3f && f < 3f) return f; }
+        } catch (Exception ignored) { }
+        return 0.75f * W / side;   // a typical main camera (~67° across)
     }
 
     private static Size pick(Size[] sizes, int w, int h) {
@@ -389,6 +408,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         S = Brain.RES[resIdx];
         synchronized (frameLock) { MAXF = maxFrames(S); frames = new byte[MAXF][]; fN = 0; }
         motion = new Brain(resIdx, widthIdx, 1, threads); blind = new Brain(resIdx, widthIdx, 1, threads);
+        calib = new EgoWarp.Calib(getPreferences(MODE_PRIVATE).getInt("signs", EgoWarp.DEFAULT_SIGNS));
         Snap sn = new Snap();
         long[] st = new long[1];
         loadBrain(motion, "motion", st); loadBrain(blind, "blind", null);
@@ -604,11 +624,12 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     private void trainSteps(final int B, GpuBrain gm, String engine, Brain mo, Brain bl, Snap prev, double eC, double eB, double eM, long steps, long t0, long s0,
                             float[] hC, float[] hB, float[] hM, String msg, java.util.concurrent.ExecutorService blindExec) {
-        long lastViz = 0, lastHist = 0;
+        long lastViz = 0, lastHist = 0; double eT = 0; boolean calSaved = false;
         while (training) {
             long nowMs = SystemClock.elapsedRealtime();
             // ---- gather a batch of (view, movement, view 0.2 s later)
-            float[][] xs = new float[B][], as = new float[B][], ys = new float[B][], zs = new float[B][];
+            // xs: the view as it was; xw: the same view turned the way the gyroscope says the phone turned (what the motion brain gets)
+            float[][] xs = new float[B][], xw = new float[B][], as = new float[B][], ys = new float[B][], zs = new float[B][];
             int got = 0; long avail;
             synchronized (frameLock) { avail = fN; }
             if (!paused && avail > K + 30) {
@@ -625,7 +646,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     float[] x = toF(xb), y = toF(yb);
                     float[] a = action(ti, tj);
                     if (a == null) continue;
-                    xs[got] = x; ys[got] = y; as[got] = a; zs[got] = new float[Brain.A]; got++;
+                    xs[got] = x; ys[got] = y; as[got] = a; zs[got] = new float[Brain.A];
+                    xw[got] = EgoWarp.warp(x, mo.S, focal, a, calib.signs()); got++;
                 }
             }
             if (got == B) {
@@ -635,13 +657,18 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     // with the GPU busy on the main brain, the blind twin learns on the processor at the same time
                     java.util.concurrent.Future<Float> fb = null;
                     if (useBlind && gm != null) { final float[][] fx = xs, fz = zs, fy = ys; fb = blindExec.submit(() -> bl.train(fx, fz, fy)); }
-                    lm = gm != null ? gm.train(xs, as, ys) : mo.train(xs, as, ys);
+                    lm = gm != null ? gm.train(xw, as, ys) : mo.train(xw, as, ys);
                     if (useBlind) lb = fb != null ? fb.get() : bl.train(xs, zs, ys);
                 }
                 catch (Exception e) { blindExec.shutdownNow(); return; }   // brain was shut down (size switch / leaving the screen)
-                double lc = 0;
-                for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k]; lc += e * e; }
-                lc /= B * xs[0].length;
+                double lc = 0, lt = 0;
+                for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k], et = xw[b][k] - ys[b][k]; lc += e * e; lt += et * et; }
+                lc /= B * xs[0].length; lt /= B * xs[0].length;
+                eT = eT == 0 ? lt : eT + 0.02 * (lt - eT);
+                // keep checking which way the gyroscope's axes map onto the image (a couple of moments per step: cheap)
+                for (int b = 0; b < Math.min(2, B); b++)
+                    if (calib.add(xs[b], as[b], ys[b], mo.S, focal) || (calib.settled() && !calSaved)) {
+                        getPreferences(MODE_PRIVATE).edit().putInt("signs", calib.signs()).apply(); calSaved = calib.settled(); }
                 double al = steps - s0 < 30 && eC == 0 ? 0.3 : 0.02;
                 if (eC == 0) { eC = lc; eB = lb; eM = lm; }
                 eC += al * (lc - eC); if (useBlind) eB += al * (lb - eB); eM += al * (lm - eM);
@@ -673,7 +700,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 }
                 if (curB != null) {
                     float[] cur = toF(curB), old = toF(oldB);
-                    try { sn.imagined = gm != null ? gm.predict(old, act0) : mo.predict(old, act0); } catch (RuntimeException e) { return; }
+                    float[] oldTurned = EgoWarp.warp(old, mo.S, focal, act0, calib.signs());
+                    try { sn.imagined = gm != null ? gm.predict(oldTurned, act0) : mo.predict(oldTurned, act0); } catch (RuntimeException e) { return; }
                     sn.now = cur;
                     sn.surprise = new float[cur.length];
                     for (int k = 0; k < cur.length; k++) sn.surprise[k] = Math.abs(sn.imagined[k] - cur[k]);
@@ -683,7 +711,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = B;
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
-                sn.eCopy = eC; sn.eBlind = eB; sn.eMotion = eM; sn.msg = msg;
+                sn.eCopy = eC; sn.eBlind = eB; sn.eMotion = eM; sn.eTurn = eT; sn.calSettled = calib.settled(); sn.msg = msg;
                 snap = sn;
                 dash.postInvalidate();
             }
@@ -780,6 +808,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
             label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s (%.0f views/s)", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps, s.sps * s.batch), m, y, 0xFF9FB1A6, 11, false);
             y += 14 * d;
             label(cv, "Engine: " + s.engine, m, y, 0xFF9FB1A6, 11, false);
+            y += 14 * d;
+            label(cv, s.eTurn > 0 && s.eCopy > 0
+                    ? String.format(Locale.US, "Turn correction%s: undoing the phone's turn alone cuts the copy error by %.0f%%", s.calSettled ? " ✓" : " (calibrating, keep turning)", 100 * (1 - s.eTurn / s.eCopy))
+                    : "Turn correction: waiting for movement", m, y, 0xFF9FB1A6, 11, false);
             y += 14 * d;
             // --- first-layer filters
             if (s.filters != null && y + 40 * d < H) {

@@ -3,6 +3,7 @@
 Four screens, switched with the tab bar at the bottom: Learn · Objects · Imagine · Record.
 
 **1. Learn (opens first).** The phone learns live to predict what its camera will see 0.2 s ahead, from the current view plus its own movement (gyroscope + accelerometer). Everything runs on the phone. The convolutions run in native C (`app/src/main/cpp/brainnative.c`), vectorised with NEON on arm64, 2–3× faster than the Java fallback; the rest is plain Java (`Brain.java`: a small convolutional network with movement-modulated channels (FiLM), hand-written backpropagation, Adam, multithreaded).
+- **Turn correction** (`EgoWarp.java`): before predicting, the old view is turned the way the gyroscope says the phone turned (a rotation homography using the lens's focal length). The brain only has to learn what a turn can't explain: things moving by themselves and parallax. It costs one lookup per pixel on the CPU, nothing on the GPU. Which way the gyroscope's axes map onto the image is checked live against what the camera sees (all 8 sign patterns) and remembered. On a synthetic test, the correction alone cuts the copy error by 72%, and a brain using it starts at a lower error than a brain without it reaches after 2000 steps.
 - Three views: what it sees now, what it imagined 0.2 s earlier for this moment, and a surprise map (where it was wrong).
 - Learning curves for three predictors trained on the same moments: copying the last view (no learning), a blind brain (no movement data) and a brain that knows its movement. The gap between the last two is what self-motion knowledge buys.
 - Its first-layer visual filters, live.
@@ -10,7 +11,7 @@ Four screens, switched with the tab bar at the bottom: Learn · Objects · Imagi
 - **Speed test** (in settings): measures views learned per second on this phone for each size, with both GPU kernel sets and the CPU.
 - **GPU engine** (default on): the whole learning step of the predictor runs as OpenGL ES 3.1 compute shaders on the phone's GPU (`GpuShaders.java`, `GpuBrain.java`, `AndroidGpu.java`); only the updated parameters come back each step. At start-up it must match the CPU engine's gradients (self-test), otherwise the app falls back to the CPU. Two kernel sets: *tiled* (8×8 pixel tiles in on-chip shared memory, inputs and weights loaded once per workgroup) and *simple*; the app times both on your GPU and keeps the faster one for each size. Verified off the phone against the CPU engine at every size including 256 px (gradient agreement ~1e-7). "GPU: off" switches back to the native CPU engine.
 - "Blind" switch: turn off the comparison brain to learn twice as fast.
-- Pink outlines on the live view: regions it could not predict (things moving on their own). Unsupervised, from prediction error.
+- Pink outlines on the live view: regions it could not predict (things moving on their own). Unsupervised, from prediction error; with the turn correction, the phone's own turning no longer shows up here.
 - It remembers the last ~60 s of views and trains on random moments from them.
 
 **2. Objects.** Teach the phone a thing by holding "Hold to teach" while you move around it (it stores views every 0.1 s), name it, and it recognises it from other sides.
