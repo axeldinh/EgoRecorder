@@ -79,4 +79,26 @@ final class LearnGpuSetup {
         double rel = Math.sqrt(num / Math.max(den, 1e-30));
         return rel < 1e-3 ? null : String.format(Locale.US, "self-test mismatch %.1e", rel);
     }
+
+    /** Views per second with the GPU and the processor learning together (GpuBrain.trainShared), the processor taking bc views
+     *  per step beside the GPU's B. The brain is put back as it was. */
+    static double benchShared(Brain br, int B, int kind, int bc) {
+        GpuApi g = null; int t0 = br.t; float[] P0 = br.P.clone(), m0 = br.m.clone(), v0 = br.v.clone();
+        try {
+            g = new AndroidGpu(); GpuBrain gb = new GpuBrain(br, g, B, kind);
+            int n = br.K * br.S * br.S; Random rr = new Random(2);
+            float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A], cx = new float[bc][n], cy = new float[bc][n], ca = new float[bc][Brain.A];
+            for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = rr.nextFloat(); ys[b][q] = rr.nextFloat(); }
+            for (int b = 0; b < bc; b++) for (int q = 0; q < n; q++) { cx[b][q] = rr.nextFloat(); cy[b][q] = rr.nextFloat(); }
+            java.util.function.Function<float[], float[]> cpu = gg -> new float[]{br.gradSum(cx, ca, cy, gg), bc};
+            gb.trainShared(xs, as, ys, cpu);   // warm-up
+            long s0 = System.nanoTime(); int steps = 0;
+            while (steps < 2 || (steps < 20 && System.nanoTime() - s0 < 1_500_000_000L)) { gb.trainShared(xs, as, ys, cpu); steps++; }
+            return steps * (double) (B + bc) / ((System.nanoTime() - s0) / 1e9);
+        } catch (Throwable e) { return 0; }
+        finally {
+            if (g != null) try { g.release(); } catch (Throwable ignored) { }
+            br.t = t0; System.arraycopy(P0, 0, br.P, 0, P0.length); System.arraycopy(m0, 0, br.m, 0, m0.length); System.arraycopy(v0, 0, br.v, 0, v0.length);
+        }
+    }
 }
