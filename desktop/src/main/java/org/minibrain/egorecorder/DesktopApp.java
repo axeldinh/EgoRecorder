@@ -20,6 +20,8 @@ import java.awt.event.WindowEvent;
 /** MiniBrain for Windows and macOS: the phone app's brains, learning live from the computer's camera. */
 public final class DesktopApp {
     public static void main(String[] args) {
+        DebugReport.installCrashHandler(Ui.dir());
+        DebugReport.log("MiniBrain starting: " + System.getProperty("os.name") + " " + System.getProperty("os.arch"));
         if (Ui.PREFS.getBoolean("gpu", true)) DesktopGpu.init();   // must run on the main thread, before the window toolkit
         System.setProperty("apple.awt.application.name", "MiniBrain");
         SwingUtilities.invokeLater(DesktopApp::build);

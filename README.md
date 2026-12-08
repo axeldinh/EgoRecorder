@@ -31,6 +31,10 @@ Three screens, switched with the tab bar at the bottom: Learn · Objects · Imag
 - *What if I turn?*: freeze a view, pick a turn (±45° left/right, ±30° up/down) and it imagines the result by chaining its 0.2 s predictions in ~7° steps. Then turn the phone for real: when you reach the target it scores imagined vs real against "nothing changes".
 - *Dream*: from what it sees now it imagines a 15 s walk with a wandering gaze, feeding each imagined frame back in as its next view.
 
+**Debug report** (⚙ settings → *Save debug report*; on the desktop, the *Debug report* button): saves one .zip to `Downloads/EgoRecorder` (desktop: `~/MiniBrain/debug`) and offers to share it. It holds the settings, device and engine, learning state and curves, the last view with what the brain imagined for it and its surprise (PNG), the app's recent log (engine choices, GPU refusals, blow-ups, camera errors), the last crash if there was one, the list of saved files, and the brain itself (up to 16 MB) so it can be loaded and probed (`DebugReport.java`). Nothing from the microphone is included.
+
+**Experimental: JEPA-style learning** (`Brain.setLatent`, off in the app; processor engine only). Instead of (or besides) drawing the next view pixel by pixel, the brain's core predicts how a slowly-moving copy of its own encoder will describe the next view (BYOL / I-JEPA / V-JEPA style; the target is LayerNorm'd per position, no gradient through it). In "JEPA" mode the pixel error only teaches the decoder to draw. Gradients are checked against finite differences (`tests/src/LatentTest.java`). On COIL-100 (2000 Learn steps, unseen objects, recognition through SharedSight, mean of four cases): pixels 79.1%, hybrid (pixels + 0.05·latent) 80.4%, JEPA 79.7%; but its 0.2 s pixel prediction is worse (error ×1000 1.72 vs 1.43; copying: 1.94) and a step costs 14–25% more. Not a clear win at this size, so it stays off.
+
 Install: open the **latest** release on your phone, download `EgoRecorder.apk`, allow "install unknown apps" for your browser when asked.
 
 Built by GitHub Actions on every push (`.github/workflows/build.yml`).

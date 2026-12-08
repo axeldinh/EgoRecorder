@@ -120,6 +120,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     // ================================================================== lifecycle
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        DebugReport.installCrashHandler(getFilesDir());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -245,9 +246,57 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 .setPositiveButton("Erase", (d, x) -> { settings.dismiss(); resetBrain(); }).setNegativeButton("Cancel", null).show());
         r4.addView(speed, cell()); r4.addView(fresh, cell());
         box.addView(r4);
+        LinearLayout r5 = new LinearLayout(this);
+        Button dbg = Nav.pill(this, "Save debug report", false); dbg.setOnClickListener(v -> { settings.dismiss(); saveDebugReport(); });
+        r5.addView(dbg, cell()); box.addView(r5);
+        TextView dh = new TextView(this); dh.setTextColor(Nav.MUTED); dh.setTextSize(11); dh.setPadding(6, 4, 6, 8);
+        dh.setText("Saves a .zip to Downloads/EgoRecorder (settings, engine, learning curves, the last views, recent log, any crash, and the brain itself) that you can share for debugging. Nothing from the microphone is included.");
+        box.addView(dh);
         android.widget.ScrollView sv = new android.widget.ScrollView(this); sv.addView(box);
         settings = new android.app.AlertDialog.Builder(this).setView(sv).create();
         settings.show();
+    }
+    /** Builds a debug report (DebugReport) off the UI thread, saves it to Downloads/EgoRecorder and offers to share it. */
+    private void saveDebugReport() {
+        android.widget.Toast.makeText(this, "Saving debug report…", android.widget.Toast.LENGTH_SHORT).show();
+        final Snap s = snap; final Brain mo = motion, bl = blind;
+        new Thread(() -> {
+            try {
+                DebugReport r = new DebugReport("EgoRecorder");
+                String ver = "?"; try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) { }
+                r.put("version", ver)
+                 .put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + " (" + android.os.Build.DEVICE + "), Android " + android.os.Build.VERSION.RELEASE
+                         + " / SDK " + android.os.Build.VERSION.SDK_INT + ", " + String.join(" ", android.os.Build.SUPPORTED_ABIS))
+                 .put("screen", "Learn").put("detail", Brain.RES_NAMES[resIdx]).put("brain size", Brain.WIDTH_NAMES[widthIdx])
+                 .put("GPU setting", useGpu).put("blind twin", blindOn).put("paused", paused)
+                 .put("engine", s.engine).put("message", s.msg)
+                 .put("steps", s.steps).put("views/step", s.batch).put("steps/s", String.format(Locale.US, "%.2f", s.sps)).put("frames seen", s.frames)
+                 .put("error copy / blind / motion / turn", String.format(Locale.US, "%.6f / %.6f / %.6f / %.6f", s.eCopy, s.eBlind, s.eMotion, s.eTurn))
+                 .put("processor share", s.blindShare).put("turn calibration settled", s.calSettled).put("focal", focal)
+                 .put("long-term memory", memory == null ? "none" : "on");
+                r.curve("copy", s.hCopy).curve("blind", s.hBlind).curve("motion", s.hMotion);
+                r.view("now", s.now, s.S).view("imagined", s.imagined, s.S).view("surprise", s.surprise, s.S);
+                r.brain("motion", mo, 16L << 20).brain("blind", bl, 0).folder(getFilesDir());
+                final byte[] zip = r.toBytes(); final String name = DebugReport.fileName("EgoRecorder");
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+                cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+                cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/EgoRecorder");
+                final android.net.Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) throw new java.io.IOException("Downloads refused the file");
+                try (java.io.OutputStream o = getContentResolver().openOutputStream(uri)) { o.write(zip); }
+                DebugReport.log("debug report saved: " + name + " (" + zip.length / 1024 + " kB)");
+                runOnUiThread(() -> new android.app.AlertDialog.Builder(this).setTitle("Debug report saved")
+                        .setMessage("Downloads/EgoRecorder/" + name + " (" + Math.max(1, zip.length / 1024) + " kB)")
+                        .setPositiveButton("Share", (d, x) -> {
+                            Intent i = new Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(Intent.createChooser(i, "Send debug report"));
+                        }).setNegativeButton("Done", null).show());
+            } catch (Throwable e) {
+                DebugReport.log("debug report failed", e);
+                runOnUiThread(() -> android.widget.Toast.makeText(this, "Could not save the debug report: " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show());
+            }
+        }, "debug-report").start();
     }
     private LinearLayout.LayoutParams cell() { LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, -2, 1); l.setMargins(6, 6, 6, 6); return l; }
     private LinearLayout section(String title, String sub) {
@@ -321,7 +370,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 public void onDisconnected(CameraDevice d) { d.close(); camera = null; }
                 public void onError(CameraDevice d, int e) { d.close(); camera = null; }
             }, camHandler);
-        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); DebugReport.log("camera error", e); }
     }
 
     /** Focal length in units of the centre square's side (the brain's view), from the lens calibration or the lens and sensor sizes. */
@@ -367,7 +416,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 }
                 public void onConfigureFailed(CameraCaptureSession s) { setMsg("Camera session failed"); }
             }, camHandler);
-        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); DebugReport.log("camera error", e); }
     }
 
     /** Camera frame → upright, centre-square colour view (brightness S×S + two half-size colour planes, see Colour). */
@@ -605,8 +654,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 gpu = null; gm = gbl = null; B = Brain.batchFor(resIdx, widthIdx); mo.lr = Brain.lrFor(B);
                 String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 engine = (NativeConv.OK ? "native CPU" : "Java CPU") + " (GPU off: " + (m.length() > 40 ? m.substring(0, 40) + "…" : m) + ")";
+                DebugReport.log("GPU engine refused", e);
             }
         }
+        DebugReport.log("learning " + Brain.RES_NAMES[resIdx] + " " + Brain.WIDTH_NAMES[widthIdx] + " on: " + engine + ", batch " + B);
         try { trainLoopBody(B, gm, gbl, engine); }
         finally {
             if (gm != null) try { gm.syncAll(); } catch (Throwable ignored) { }

@@ -40,6 +40,7 @@ public final class Guard {
         br.lr = Math.max(lr0 / 64f, br.lr * 0.5f);
         if (tr != null) tr.uploadAll();
         recoveries++;
+        DebugReport.log("guard: learning blew up (loss " + loss + ") at step " + t + ", went back to the last good copy, learning rate now " + br.lr);
         return true;
     }
 

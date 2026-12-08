@@ -41,7 +41,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
 
     private final Webcam cam;
     private final JComboBox<String> detail = new JComboBox<>(Brain.RES_NAMES), size = new JComboBox<>(Brain.WIDTH_NAMES);
-    private final JButton pauseBtn = Ui.pill("Pause", false), gpuBtn = Ui.pill("GPU", false), imagineBtn = Ui.pill("Imagine the next 5 s", false), freshBtn = Ui.pill("New brain", false);
+    private final JButton pauseBtn = Ui.pill("Pause", false), gpuBtn = Ui.pill("GPU", false), imagineBtn = Ui.pill("Imagine the next 5 s", false), freshBtn = Ui.pill("New brain", false), debugBtn = Ui.pill("Debug report", false);
     private final Dash dash = new Dash();
 
     private final Object frameLock = new Object();
@@ -69,7 +69,9 @@ final class LearnView extends JPanel implements Webcam.Listener {
         useGpu = Ui.PREFS.getBoolean("gpu", true);
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 8)); bar.setBackground(Ui.PANEL);
         bar.add(Ui.label("Detail", Ui.MUTED, 12)); bar.add(detail); bar.add(Ui.label("Brain size", Ui.MUTED, 12)); bar.add(size);
-        bar.add(gpuBtn); bar.add(pauseBtn); bar.add(imagineBtn); bar.add(freshBtn);
+        bar.add(gpuBtn); bar.add(pauseBtn); bar.add(imagineBtn); bar.add(freshBtn); bar.add(debugBtn);
+        debugBtn.setToolTipText("Save a .zip (settings, engine, curves, last views, log, any crash, the brain) to ~/MiniBrain/debug to send for debugging");
+        debugBtn.addActionListener(e -> saveDebugReport());
         detail.setSelectedIndex(resIdx); size.setSelectedIndex(widthIdx);
         detail.addActionListener(e -> switchConfig(detail.getSelectedIndex(), widthIdx));
         size.addActionListener(e -> switchConfig(resIdx, size.getSelectedIndex()));
@@ -85,6 +87,32 @@ final class LearnView extends JPanel implements Webcam.Listener {
             stopBrain(false); brainFile().delete(); historyFile().delete(); memoryFile().delete(); startBrain();
         });
         add(bar, BorderLayout.NORTH); add(dash, BorderLayout.CENTER);
+    }
+    /** Saves a debug report (DebugReport) to ~/MiniBrain/debug and shows where. */
+    private void saveDebugReport() {
+        final Snap s = snap; final Brain b = brain; debugBtn.setEnabled(false);
+        new Thread(() -> {
+            String msg;
+            try {
+                DebugReport r = new DebugReport("MiniBrain");
+                r.put("screen", "Learn").put("detail", Brain.RES_NAMES[resIdx]).put("brain size", Brain.WIDTH_NAMES[widthIdx])
+                 .put("GPU setting", useGpu).put("OpenGL engine", DesktopGpu.available() ? "available" : DesktopGpu.why()).put("Metal engine", MetalBrain.OK ? "available (" + MetalBrain.WHY + ")" : MetalBrain.WHY)
+                 .put("camera", cam.status).put("paused", paused).put("engine", s.engine).put("message", s.msg)
+                 .put("steps", s.steps).put("views/step", s.batch).put("steps/s", String.format(java.util.Locale.US, "%.2f", s.sps))
+                 .put("error copy / brain", String.format(java.util.Locale.US, "%.6f / %.6f", s.eCopy, s.eBrain))
+                 .put("long-term memory", memory == null ? "none" : "on");
+                r.curve("copy", s.hCopy).curve("brain", s.hBrain);
+                r.view("now", s.now, s.S).view("imagined", s.imagined, s.S).view("surprise", s.surprise, s.S);
+                r.brain("learn", b, 16L << 20).folder(Ui.dir());
+                File dir = new File(Ui.dir(), "debug"); dir.mkdirs(); File f = new File(dir, DebugReport.fileName("MiniBrain"));
+                try (java.io.OutputStream o = new java.io.FileOutputStream(f)) { r.write(o); }
+                DebugReport.log("debug report saved: " + f);
+                msg = "Saved " + f.getAbsolutePath() + " (" + Math.max(1, f.length() / 1024) + " kB).";
+                try { if (java.awt.Desktop.isDesktopSupported()) java.awt.Desktop.getDesktop().open(dir); } catch (Exception ignored) { }
+            } catch (Throwable e) { DebugReport.log("debug report failed", e); msg = "Could not save the debug report: " + e; }
+            final String m = msg;
+            javax.swing.SwingUtilities.invokeLater(() -> { debugBtn.setEnabled(true); JOptionPane.showMessageDialog(this, m, "Debug report", JOptionPane.INFORMATION_MESSAGE); });
+        }, "debug-report").start();
     }
     private void markGpu() { boolean has = DesktopGpu.available() || MetalBrain.OK; gpuBtn.setText(useGpu && has ? "GPU: on" : "GPU: off"); Ui.style(gpuBtn, useGpu && has); }
 
@@ -187,6 +215,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
                 gpu = null; gb = null; engine += " (GPU off: " + e.getMessage() + ")";
             }
         }
+        DebugReport.log("learning " + Brain.RES_NAMES[resIdx] + " " + Brain.WIDTH_NAMES[widthIdx] + " on: " + engine + ", batch " + B);
         try { body(br, gb, B, engine); }
         finally {
             if (gb != null) try { gb.syncAll(); } catch (Throwable ignored) { }
