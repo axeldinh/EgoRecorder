@@ -40,13 +40,25 @@ public final class Brain {
     }
     private static long conv(int ci, int co) { return (long) co * ci * 9 + co; }
 
-    /** Batch size that keeps the GPU's activation memory around 256 MB however big the brain gets. */
-    public static int batchFor(int resIdx, int widthIdx) {
+    /** Batch size that keeps the GPU's activation memory around 256 MB however big the brain gets (at most 12). */
+    public static int batchFor(int resIdx, int widthIdx) { return (int) Math.max(2, Math.min(12, maxBatch(resIdx, widthIdx))); }
+    /** the most views per step that fit in ~256 MB of GPU activations */
+    static long maxBatch(int resIdx, int widthIdx) {
         int S = RES[resIdx]; long per = 0; int c1 = WIDTHS[widthIdx][0], c2 = WIDTHS[widthIdx][1];
         for (int s = S, k = 0; s >= 8; s /= 2, k++) per += (long) (k == 0 ? c1 : c2) * s * s * (k == 0 ? 4 : 6);   // enc, dec, grads, upsampled copies
         per *= 4; per += (long) Colour.K * S * S * 4 * 5;
-        return (int) Math.max(2, Math.min(12, 256L * 1024 * 1024 / per));
+        return 256L * 1024 * 1024 / per;
     }
+    /** Batch sizes worth trying on a GPU: bigger batches cost the GPU few extra passes, so it learns more views per second.
+     *  Tested: per view learned, batches of 12, 24 and 48 teach about the same (with the learning rate scaled by √(B/12)). */
+    public static int[] batchOptions(int resIdx, int widthIdx) {
+        long mx = maxBatch(resIdx, widthIdx); int b0 = batchFor(resIdx, widthIdx);
+        java.util.List<Integer> l = new java.util.ArrayList<>(); l.add(b0);
+        for (int b : new int[]{24, 48}) if (b > b0 && b <= mx) l.add(b);
+        int[] o = new int[l.size()]; for (int i = 0; i < o.length; i++) o[i] = l.get(i); return o;
+    }
+    /** learning rate for a batch size (Adam; √ scaling from the 12-view default) */
+    public static float lrFor(int batch) { return (float) (1e-3 * Math.sqrt(Math.max(1, batch) / 12.0)); }
 
     public final int S, C1, C2, L, K, resIdx, widthIdx;
     final float[] P, m, v;
