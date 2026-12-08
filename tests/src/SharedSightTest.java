@@ -189,7 +189,26 @@ public final class SharedSightTest {
         try (java.io.DataOutputStream o = new java.io.DataOutputStream(new java.io.FileOutputStream(new File(dir, "brain_motion_r0_w1.bin")))) { lb.save(o); }
         SharedSight found = SharedSight.load(dir, "brain_motion_");
         if (found == null || found.steps() != lb.steps() || !found.name().equals("32 px Medium")) { System.out.println("FAIL: did not find the trained Learn brain"); System.exit(1); }
-        found.shutdown(); decoy.shutdown();
+        found.shutdown();
+        // 3b. the brain Learn is set to is lent, whatever its detail and however little it learned
+        if (SharedSight.load(dir, "brain_motion_", 2, 1) != null) { System.out.println("FAIL: lent a Learn brain that was never saved"); System.exit(1); }
+        SharedSight chosenB = SharedSight.load(dir, "brain_motion_", 1, 0);
+        if (chosenB == null || !chosenB.name().equals("64 px Small")) { System.out.println("FAIL: did not lend the selected (untrained) Learn brain"); System.exit(1); }
+        chosenB.shutdown();
+        for (int r = 2; r <= 3; r++) {   // 128 and 256 px brains look at the crop at 64 px
+            Brain big = new Brain(r, 4, 3, 1);
+            try (java.io.DataOutputStream o = new java.io.DataOutputStream(new java.io.FileOutputStream(new File(dir, "brain_motion_r" + r + "_w4.bin")))) { big.save(o); }
+            SharedSight bs = SharedSight.load(dir, "brain_motion_", r, 4);
+            if (bs == null || bs.side != 64) { System.out.println("FAIL: did not lend the " + Brain.RES_NAMES[r] + " brain at 64 px"); System.exit(1); }
+            byte[] view = SharedSight.crop(comp(objs[0][0], null), N, 0, 0, N, MEM);
+            long tb = System.nanoTime(); float[] d1 = bs.describe(view, MEM, false); double ms = (System.nanoTime() - tb) / 1e6;
+            float[] d2 = bs.describe(view, MEM, false), d3 = bs.describe(view.clone(), MEM, false);   // remembered, and described afresh
+            double n2 = 0; for (float v : d1) { if (!Float.isFinite(v)) { System.out.println("FAIL: non-finite description"); System.exit(1); } n2 += v * v; }
+            for (int k = 0; k < d1.length; k++) if (Math.abs(d1[k] - d2[k]) > 1e-6 || Math.abs(d1[k] - d3[k]) > 1e-5) { System.out.println("FAIL: remembered description differs"); System.exit(1); }
+            System.out.printf("lent %s Giant brain: %d numbers, norm %.3f, %.1f ms per description%n", Brain.RES_NAMES[r], d1.length, Math.sqrt(n2), ms);
+            bs.shutdown(); big.shutdown();
+        }
+        decoy.shutdown();
         for (File x : dir.listFiles()) x.delete(); dir.delete();
         // 4. a new Objects brain started from Learn's encoder
         WorldBrain w0 = new WorldBrain(0, 1, 5, threads), w1 = new WorldBrain(0, 1, 5, threads);

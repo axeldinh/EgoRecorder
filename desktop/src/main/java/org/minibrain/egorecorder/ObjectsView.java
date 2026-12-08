@@ -42,17 +42,18 @@ import java.util.Random;
  * it from other sides. Same method as the phone: in the background the brain keeps learning, without labels,
  * that views seen close together in time belong together (temporal contiguity, VICReg with an expander);
  * recognition compares the reticle with every taught view using learned features plus a small pixel template.
- * With "Paint" you colour the thing in with the mouse instead (right button: "not this"); the mask follows it as it
- * moves (ObjectMask), and teaching stores, and recognition looks at, only what is inside it.
+ * Or drag over the thing in the picture to paint it in (right button: "not this") before teaching; the mask follows it as
+ * it moves (ObjectMask), and teaching stores, and recognition looks at, only what is inside it. Recognition also sees with
+ * the brain Learn is set to (its Detail and Brain size), whichever that is.
  */
 final class ObjectsView extends JPanel implements Webcam.Listener {
     static final int MEM = 64, MAXF = 600;
     private final Webcam cam;
-    private final JButton teachBtn = Ui.pill("Hold to teach (or hold Space)", false), learnBtn = Ui.pill("Learning: on", true), regionsBtn = Ui.pill("Regions: off", false);
-    private final JButton paintBtn = Ui.pill("Paint: off", false), notBtn = Ui.pill("Not this", false), clearBtn = Ui.pill("Clear mask", false);
+    private final JButton teachBtn = Ui.pill(TEACH_SQUARE, false), learnBtn = Ui.pill("Learning: on", true), regionsBtn = Ui.pill("Regions: off", false);
+    private final JButton clearBtn = Ui.pill("Clear mask", false);
     // the chosen object (ObjectMask): painted with the mouse, followed on the camera thread; guarded by itself
     private final ObjectMask om = new ObjectMask();
-    private volatile int paintMode = 0;          // 0 off, 1 paint the object, 2 paint "not this"
+    private volatile int droppedViews = 0;       // views skipped while teaching because the mask was lost
     private volatile float[] lastGrey;
     static final class Chosen { byte[] frame; int n; boolean[] mask; boolean lost; }
     private volatile Chosen chosen = new Chosen();
@@ -76,10 +77,9 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         resIdx = Math.min(WorldBrain.RES.length - 1, Ui.PREFS.getInt("objres", 1));
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 8)); bar.setBackground(Ui.PANEL);
         teachBtn.setBackground(Ui.RED);
-        bar.add(teachBtn); bar.add(paintBtn); bar.add(notBtn); bar.add(clearBtn); bar.add(learnBtn); bar.add(regionsBtn);
-        paintBtn.addActionListener(e -> setPaint(paintMode == 1 ? 0 : 1));
-        notBtn.addActionListener(e -> setPaint(paintMode == 2 ? 0 : 2));
-        clearBtn.addActionListener(e -> { synchronized (om) { om.clear(); } setPaint(0); }); bar.add(Ui.label("Detail", Ui.MUTED, 12)); bar.add(res);
+        bar.add(teachBtn); bar.add(clearBtn); bar.add(learnBtn); bar.add(regionsBtn);
+        clearBtn.setEnabled(false);
+        clearBtn.addActionListener(e -> { synchronized (om) { om.clear(); } chosen = new Chosen(); markMask(false); view.repaint(); }); bar.add(Ui.label("Detail", Ui.MUTED, 12)); bar.add(res);
         res.setSelectedIndex(resIdx);
         res.addActionListener(e -> { int r = res.getSelectedIndex(); if (r == resIdx) return; boolean was = active; if (was) stopBrain(true); resIdx = r; Ui.PREFS.putInt("objres", r); if (was) startBrain(); });
         teachBtn.addMouseListener(new MouseAdapter() {
@@ -94,24 +94,31 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         loadObjects(); refreshShelf();
     }
 
-    private void setPaint(int mode) {
-        paintMode = mode; paintBtn.setText(mode == 1 ? "Paint: on" : "Paint: off"); Ui.style(paintBtn, mode == 1); Ui.style(notBtn, mode == 2); view.repaint();
+    private static final String TEACH_SQUARE = "Hold to teach what's in the square (or Space)", TEACH_MASK = "Hold to teach the painted thing (or Space)";
+    private volatile boolean hasMask = false;
+    /** the buttons follow whether something is painted: Teach says what it will store, Clear mask only works with a mask */
+    private void markMask(boolean has) {
+        if (has == hasMask) return; hasMask = has;
+        SwingUtilities.invokeLater(() -> { clearBtn.setEnabled(has); if (!teaching) teachBtn.setText(has ? TEACH_MASK : TEACH_SQUARE); });
     }
-    /** the mouse at (x, y) in the view paints with a brush ~2 cells wide (of 32 across the square); right button: "not this" */
+    /** dragging the mouse over the picture paints with a brush ~2 cells wide (of 32 across the square); right button: "not this" */
     private void paintAt(MouseEvent e) {
-        int mode = SwingUtilities.isRightMouseButton(e) ? 2 : paintMode; if (mode == 0) return;
+        if (!active || teaching) return;
+        boolean erase = SwingUtilities.isRightMouseButton(e) || e.isControlDown();   // Ctrl-click: "not this" with a one-button mouse
+        if (erase && !hasMask) return;
         float[] g = lastGrey; int[] sq = view.square(); if (g == null || sq[2] <= 0) return;
         boolean[] p = new boolean[ObjectMask.N * ObjectMask.N];
         ObjectMask.brush(p, (e.getX() - sq[0]) / (float) sq[2] * ObjectMask.N, (e.getY() - sq[1]) / (float) sq[2] * ObjectMask.N, 1.8f);
-        synchronized (om) { om.paint(p, g, mode == 1); }
-        view.repaint();
+        boolean has; synchronized (om) { om.paint(p, g, !erase); has = om.mask() != null; }
+        markMask(has); view.repaint();
     }
 
-    void startTeach() { if (teaching || !active) return; synchronized (objLock) { pending.clear(); } teaching = true; teachBtn.setText("Turn it slowly…"); }
+    void startTeach() { if (teaching || !active) return; synchronized (objLock) { pending.clear(); } droppedViews = 0; teaching = true; teachBtn.setText("Turn it slowly…"); }
     void endTeach() {
-        if (!teaching) return; teaching = false; teachBtn.setText("Hold to teach (or hold Space)");
+        if (!teaching) return; teaching = false; teachBtn.setText(hasMask ? TEACH_MASK : TEACH_SQUARE);
         List<byte[]> got; synchronized (objLock) { got = new ArrayList<>(pending); pending.clear(); }
-        if (got.size() < 5) { snap.msg = "Hold the button a little longer (at least half a second)."; return; }
+        if (got.size() < 5) { snap.msg = droppedViews > got.size() ? "The mask lost the thing, so almost nothing was stored. Paint it again (or Clear mask) and turn it more slowly."
+                : "Hold the button a little longer (at least half a second)."; return; }
         SwingUtilities.invokeLater(() -> {
             String name = JOptionPane.showInputDialog(this, "What is it? (" + got.size() + " views)", "Teach", JOptionPane.QUESTION_MESSAGE);
             if (name == null || name.isBlank()) return;
@@ -146,12 +153,13 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
 
     // ------------------------------------------------------------------ lifecycle
     void resume() { if (active) return; active = true; cam.addListener(this); startBrain(); }
-    void pause() { if (!active) return; active = false; teaching = false; cam.removeListener(this); stopBrain(true); synchronized (om) { om.clear(); } chosen = new Chosen(); }
+    void pause() { if (!active) return; active = false; teaching = false; cam.removeListener(this); stopBrain(true); synchronized (om) { om.clear(); } chosen = new Chosen(); markMask(false); }
     private File brainFile() { return new File(Ui.dir(), "objbrain_r" + resIdx + ".bin"); }
     private void startBrain() {
         R = 2 * WorldBrain.RES[resIdx];
         synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
-        shared = SharedSight.load(Ui.dir(), "brain_");   // what the Learn tab has learned (null if nothing yet)
+        // the brain the Learn tab is set to (same Detail and Brain size; null if it was never saved)
+        shared = SharedSight.load(Ui.dir(), "brain_", Ui.PREFS.getInt("res", 1), Ui.PREFS.getInt("width", 1));
         brain = new WorldBrain(resIdx, 1, 5, Ui.threads());
         if (brainFile().exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(brainFile())))) { brain.load(in); } catch (Exception ignored) { }
         else if (shared != null) shared.startWorld(brain);   // a new Objects brain starts from the edges and textures Learn found
@@ -173,11 +181,13 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         Chosen ch = new Chosen(); ch.frame = f; ch.n = n;
         synchronized (om) { om.track(g); boolean[] mk = om.mask(); ch.mask = mk == null ? null : mk.clone(); ch.lost = om.lost; }
         chosen = ch;
+        markMask(ch.mask != null);
         long now = System.currentTimeMillis();
         if (teaching && now - lastTeach > 100) {
             byte[] crop = ch.mask == null ? cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM)   // the reticle: centre half of the square
                     : ch.lost ? null : ObjectMask.cutout(f, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null);   // only the chosen thing
             if (crop != null) { lastTeach = now; synchronized (objLock) { if (pending.size() < 120) pending.add(crop); } }
+            else { lastTeach = now; droppedViews++; }
         }
     }
 
@@ -261,14 +271,15 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                     double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
                     int np; synchronized (objLock) { np = pending.size(); }
                     Chosen cs = chosen;
-                    s.msg = teaching ? (cs.mask != null && cs.lost ? "Lost it — turn it back slowly so the mask finds it again" : "Teaching: " + np + " views, turn it slowly")
-                            : paintMode == 1 ? "Colour the thing in with the mouse (right button: not this)" : paintMode == 2 ? "Paint over what isn't part of it"
-                            : cs.mask != null && cs.lost ? "Lost the painted thing — show it again, or Clear mask" : null;
+                    s.msg = teaching ? (cs.mask != null && cs.lost ? "Lost it — nothing is stored until the mask finds it again; turn it back slowly" : "Teaching: " + np + " views, turn it slowly")
+                            : cs.mask != null && cs.lost ? "Lost the painted thing — show it again, paint it again, or Clear mask" : null;
                     snap = s; view.repaint();
                 }
             } catch (RuntimeException e) { return; } catch (InterruptedException e) { return; }
         }
     }
+
+    private String sharedNote() { SharedSight sh = shared; return sh == null ? " · the Learn brain hasn't been saved yet" : String.format(Locale.US, " · also sees with the Learn brain (%s, %,d steps)", sh.name(), sh.steps()); }
 
     // ------------------------------------------------------------------ persistence (same format as the phone's objects.bin)
     private void saveObjects() {
@@ -330,7 +341,13 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                 g.setStroke(new BasicStroke(4)); g.setColor(teaching ? Ui.RED : known ? Ui.ACCENT : new Color(255, 255, 255, 200));
                 g.drawRoundRect(rx, ry, rs, rs, 24, 24);
             }
-            if (paintMode != 0) { g.setStroke(new BasicStroke(1.5f)); g.setColor(paintMode == 1 ? new Color(59, 227, 127, 150) : new Color(255, 79, 163, 150)); g.drawRect(x0, y0, side, side); }
+            if (!teaching) {   // what to do next, under the square: the steps of teaching with or without a mask
+                String guide = ch.mask == null ? "① Drag over it to paint it, or just use the square  ·  ② Hold Teach / Space and turn it  ·  ③ Name it"
+                        : ch.lost ? "The painted thing is lost: show it again, paint it again, or Clear mask"
+                        : "① Painted ✓ (right-drag: not this)  ·  ② Hold Teach / Space and turn it slowly  ·  ③ Name it";
+                g.setFont(Ui.BASE.deriveFont(12f)); g.setColor(Ui.SOFT); int gw = g.getFontMetrics().stringWidth(guide);
+                g.drawString(guide, Math.max(8, x0 + side / 2 - gw / 2), Math.min(H - 6, y0 + side + 22));
+            }
             String big = teaching ? "Teaching…" : s.label;
             if (big.length() > 0) { g.setFont(Ui.BASE.deriveFont(Font.BOLD, 26f)); int tw = g.getFontMetrics().stringWidth(big);
                 g.setColor(new Color(11, 17, 14, 210)); g.fillRoundRect(x0 + side / 2 - tw / 2 - 14, ry - 50, tw + 28, 40, 14, 14);
@@ -342,7 +359,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                 g.setColor(Ui.SOFT); g.drawString(sub, x0 + side / 2 - tw / 2, ry + rs + 25); }
             g.setColor(Ui.MUTED);
             g.drawString(String.format(Locale.US, "%s · %s brain · %,d learning steps · %.1f/s%s%s", cam.status, WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, learning ? " · learning from what it sees" : " · learning paused",
-                    shared == null ? "" : " · also sees with the Learn brain"), 16, 20);
+                    sharedNote()), 16, 20);
         }
     }
 }

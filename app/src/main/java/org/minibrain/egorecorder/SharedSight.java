@@ -19,8 +19,11 @@ import java.io.FileInputStream;
  * alike). The result is joined to Objects' own description. Cost: one encoder pass per description (about a quarter of
  * one prediction; ~2–10 M multiply-adds at 32–64 px), only when describing, never in the learning loop.
  *
- * Which brain: the most trained saved Learn brain at 32 or 64 px (bigger details would cost too much per description).
- * Objects keeps working without one; the description is then exactly what it was before.
+ * Which brain: the one Learn is set to (its current Detail and Brain size), whatever its detail, so Objects always sees
+ * with the brain you are training. Brains at 128 or 256 px look at the crop at 64 px (the crop is about half the view, so
+ * at 128 px that is the scale the brain learned at); it costs about what a 64 px brain of the same size costs. Taught
+ * views are described once and remembered (the lent brain never changes while Objects runs), so only the live view
+ * costs an encoder pass. Objects keeps working without a Learn brain; the description is then exactly what it was before.
  *
  * Measured (tests/src/SharedSightTest.java on COIL-100: both brains learn on 80 objects, recognition of 20 unseen ones
  * from 1 or 4 taught views, plain and cluttered backgrounds; mean of 4 runs): Objects alone 74.6%, with the borrowed
@@ -35,7 +38,12 @@ public final class SharedSight {
     /** weight of the borrowed description against Objects' own deep features (both normalised) */
     public static float W = 1f;
 
-    SharedSight(Brain b) { this.b = b; S = b.S; C = b.C2 + b.C2; mean = new float[C]; }
+    /** side the encoder looks at the crop at: the brain's own detail, at most 64 px */
+    final int side;
+    /** raw descriptions (before centring) of taught views, by array identity; dropped with the view */
+    private final java.util.Map<byte[], float[]> raw = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    SharedSight(Brain b) { this.b = b; S = b.S; side = Math.min(S, 64); C = b.C2 + b.C2; mean = new float[C]; }
 
     /** Learning steps of the borrowed brain (for the status line). */
     public int steps() { return b.steps(); }
@@ -57,8 +65,20 @@ public final class SharedSight {
             } catch (Exception ignored) { }
         }
         if (br < 0) return null;
-        Brain b = new Brain(br, bw, 1, 1); boolean ok = false;
-        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(new File(dir, prefix + "r" + br + "_w" + bw + ".bin"))))) { ok = b.load(in); } catch (Exception ignored) { }
+        return open(dir, prefix, br, bw);
+    }
+    /**
+     * Loads the Learn brain set to this detail and size (prefix + "r<res>_w<width>.bin"), the one Learn is running, at any
+     * detail and however little it has learned. Returns null if it has never been saved.
+     */
+    public static SharedSight load(File dir, String prefix, int res, int width) {
+        if (res < 0 || res >= Brain.RES.length || width < 0 || width >= Brain.WIDTHS.length) return null;
+        return open(dir, prefix, res, width);
+    }
+    private static SharedSight open(File dir, String prefix, int r, int w) {
+        File f = new File(dir, prefix + "r" + r + "_w" + w + ".bin"); if (!f.exists()) return null;
+        Brain b = new Brain(r, w, 1, 1); boolean ok = false;
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) { ok = b.load(in); } catch (Exception ignored) { }
         if (!ok) { b.shutdown(); return null; }
         return new SharedSight(b);
     }
@@ -76,24 +96,31 @@ public final class SharedSight {
      * a grey picture. Returns C numbers (centred, L2-normalised); observe=true also updates the running centre.
      */
     public float[] describe(byte[] grey, int side, boolean observe) {
-        int n = S * S, K = b.K; float[] x = new float[K * n];
-        for (int y = 0; y < S; y++) for (int xx = 0; xx < S; xx++) x[y * S + xx] = sample(grey, side, (xx + 0.5f) * side / S - 0.5f, (y + 0.5f) * side / S - 0.5f) / 255f;
-        for (int k = n; k < K * n; k++) x[k] = 0.5f;
-        float[] e = b.cin.fwd(b.P, x, S); Brain.relu(e);
-        float[] prev = e;
-        for (int k = 1; k <= b.L; k++) { prev = e; e = b.down[k].fwd(b.P, e, S >> (k - 1)); Brain.relu(e); }
-        // average the core (8×8) and the level above it over the whole crop
-        float[] d = new float[C]; int nc = (S >> b.L) * (S >> b.L), np = b.L >= 1 ? (S >> (b.L - 1)) * (S >> (b.L - 1)) : nc;
-        int cp = b.L >= 2 ? b.C2 : b.C1;
-        for (int c = 0; c < b.C2; c++) { float s = 0; for (int k = 0; k < nc; k++) s += e[c * nc + k]; d[c] = s / nc; }
-        for (int c = 0; c < Math.min(cp, b.C2); c++) { float s = 0; for (int k = 0; k < np; k++) s += prev[c * np + k]; d[b.C2 + c] = s / np; }
-        for (int c = 0; c < C; c++) d[c] = (float) Math.sqrt(Math.max(0, d[c]));   // square root: no single strong feature dominates
+        float[] d = observe ? null : raw.get(grey);
+        if (d == null) { d = rawDescribe(grey, side); if (!observe) raw.put(grey, d); }
+        d = d.clone();
         synchronized (mean) {
             if (observe) { seen++; float r = Math.max(0.01f, 1f / seen); for (int c = 0; c < C; c++) mean[c] += r * (d[c] - mean[c]); }
             for (int c = 0; c < C; c++) d[c] -= mean[c];
         }
         double s = 1e-9; for (float v : d) s += v * v; float inv = (float) (1 / Math.sqrt(s));
         for (int c = 0; c < C; c++) d[c] *= inv;
+        return d;
+    }
+    /** the encoder's pooled core (and the level above it) for a grey view, before centring */
+    float[] rawDescribe(byte[] grey, int gside) {
+        int H = side, n = H * H, K = b.K; float[] x = new float[K * n];
+        for (int y = 0; y < H; y++) for (int xx = 0; xx < H; xx++) x[y * H + xx] = sample(grey, gside, (xx + 0.5f) * gside / H - 0.5f, (y + 0.5f) * gside / H - 0.5f) / 255f;
+        for (int k = n; k < K * n; k++) x[k] = 0.5f;
+        float[] e = b.cin.fwd(b.P, x, H); Brain.relu(e);
+        float[] prev = e; int h = H, hp = H;
+        for (int k = 1; k <= b.L && h >= 2; k++) { prev = e; hp = h; e = b.down[k].fwd(b.P, e, h); h /= 2; Brain.relu(e); }
+        // average the core and the level above it over the whole crop
+        float[] d = new float[C]; int nc = h * h, np = hp * hp;
+        int cp = hp == H ? b.C1 : b.C2;   // the level above the core has C1 channels only when it is the first layer
+        for (int c = 0; c < b.C2; c++) { float s = 0; for (int k = 0; k < nc; k++) s += e[c * nc + k]; d[c] = s / nc; }
+        for (int c = 0; c < Math.min(cp, b.C2); c++) { float s = 0; for (int k = 0; k < np; k++) s += prev[c * np + k]; d[b.C2 + c] = s / np; }
+        for (int c = 0; c < C; c++) d[c] = (float) Math.sqrt(Math.max(0, d[c]));   // square root: no single strong feature dominates
         return d;
     }
     static float sample(byte[] im, int n, float u, float v) {
