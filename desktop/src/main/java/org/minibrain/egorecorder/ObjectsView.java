@@ -47,7 +47,7 @@ import java.util.Random;
  * the brain Learn is set to (its Detail and Brain size), whichever that is.
  */
 final class ObjectsView extends JPanel implements Webcam.Listener {
-    static final int MEM = 64, MAXF = 600;
+    static final int MAXF = 600;
     private final Webcam cam;
     private final JButton teachBtn = Ui.pill(TEACH_SQUARE, false), learnBtn = Ui.pill("Learning: on", true), regionsBtn = Ui.pill("Regions: off", false);
     private final JButton clearBtn = Ui.pill("Clear mask", false);
@@ -62,11 +62,14 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
     private final View view = new View();
 
     private final Object frameLock = new Object(); private byte[][] frames = new byte[MAXF][]; private long fN = 0;
-    private volatile int R = 64, resIdx;
+    private volatile int R = 64, resIdx, widthIdx, VS = 64;   // VS: side new taught views are stored at (ObjectViews.viewSide)
+    private final JComboBox<String> size = new JComboBox<>(WorldBrain.WIDTH_NAMES);
     private volatile SharedSight shared;   // the Learn tab's brain, lent for recognition (null until Learn has trained one)
     static final class Obj { String name; List<byte[]> views = new ArrayList<>(); volatile float[][] emb; }
     private final Object objLock = new Object(); private final List<Obj> objects = new ArrayList<>(); private final List<byte[]> pending = new ArrayList<>();
     private volatile boolean active = false, teaching = false, learning = true, showRegions = false, running = false;
+    /** learning ran out of memory at this detail and size */
+    private volatile boolean tooBig = false;
     private WorldBrain brain; private Thread worker; private long lastTeach = 0;
     private final Random rnd = new Random();
     static final class Snap { String label = "", detail = "", msg = "Show it something and hold the Teach button while you turn it."; int[] regions; long steps; double sps; }
@@ -75,6 +78,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
     ObjectsView(Webcam cam) {
         this.cam = cam; setLayout(new BorderLayout()); setBackground(Ui.BG);
         resIdx = Math.min(WorldBrain.RES.length - 1, Ui.PREFS.getInt("objres", 1));
+        widthIdx = Math.max(0, Math.min(WorldBrain.WIDTHS.length - 1, Ui.PREFS.getInt("objwidth", 1)));
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 8)); bar.setBackground(Ui.PANEL);
         teachBtn.setBackground(Ui.RED);
         bar.add(teachBtn); bar.add(clearBtn); bar.add(learnBtn); bar.add(regionsBtn);
@@ -82,6 +86,9 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         clearBtn.addActionListener(e -> { synchronized (om) { om.clear(); } chosen = new Chosen(); markMask(false); view.repaint(); }); bar.add(Ui.label("Detail", Ui.MUTED, 12)); bar.add(res);
         res.setSelectedIndex(resIdx);
         res.addActionListener(e -> { int r = res.getSelectedIndex(); if (r == resIdx) return; boolean was = active; if (was) stopBrain(true); resIdx = r; Ui.PREFS.putInt("objres", r); if (was) startBrain(); });
+        bar.add(Ui.label("Brain size", Ui.MUTED, 12)); bar.add(size); size.setSelectedIndex(widthIdx);
+        size.setToolTipText("Bigger brains see more but learn more slowly. Each detail and size keeps its own brain; taught objects are kept for all.");
+        size.addActionListener(e -> { int w = size.getSelectedIndex(); if (w == widthIdx) return; boolean was = active; if (was) stopBrain(true); widthIdx = w; Ui.PREFS.putInt("objwidth", w); if (was) startBrain(); });
         teachBtn.addMouseListener(new MouseAdapter() {
             @Override public void mousePressed(MouseEvent e) { startTeach(); }
             @Override public void mouseReleased(MouseEvent e) { endTeach(); }
@@ -138,7 +145,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         if (objs.isEmpty()) shelf.add(Ui.label("Taught objects appear here. Right-click one to forget it.", Ui.MUTED, 12));
         for (Obj o : objs) {
             byte[] v; synchronized (objLock) { v = o.views.get(o.views.size() / 2); }
-            JLabel l = new JLabel(o.name + " (" + o.views.size() + ")", new ImageIcon(Ui.img(v, MEM).getScaledInstance(72, 72, Image.SCALE_SMOOTH)), SwingConstants.CENTER);
+            JLabel l = new JLabel(o.name + " (" + o.views.size() + ")", new ImageIcon(Ui.img(v, ObjectViews.side(v)).getScaledInstance(72, 72, Image.SCALE_SMOOTH)), SwingConstants.CENTER);
             l.setVerticalTextPosition(SwingConstants.BOTTOM); l.setHorizontalTextPosition(SwingConstants.CENTER); l.setForeground(Ui.SOFT); l.setFont(Ui.BASE.deriveFont(11f));
             l.addMouseListener(new MouseAdapter() {
                 @Override public void mousePressed(MouseEvent e) { if (e.isPopupTrigger()) menu(e); }
@@ -154,21 +161,23 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
     // ------------------------------------------------------------------ lifecycle
     void resume() { if (active) return; active = true; cam.addListener(this); startBrain(); }
     void pause() { if (!active) return; active = false; teaching = false; cam.removeListener(this); stopBrain(true); synchronized (om) { om.clear(); } chosen = new Chosen(); markMask(false); }
-    private File brainFile() { return new File(Ui.dir(), "objbrain_r" + resIdx + ".bin"); }
+    private File brainFile() { return new File(Ui.dir(), ObjectViews.file("objbrain", resIdx, widthIdx)); }
     private void startBrain() {
-        R = 2 * WorldBrain.RES[resIdx];
+        R = ObjectViews.frameSide(resIdx); VS = ObjectViews.viewSide(resIdx);
         synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
         // the brain the Learn tab is set to (same Detail and Brain size; null if it was never saved)
         shared = SharedSight.load(Ui.dir(), "brain_", Ui.PREFS.getInt("res", 1), Ui.PREFS.getInt("width", 1));
-        brain = new WorldBrain(resIdx, 1, 5, Ui.threads());
+        brain = new WorldBrain(resIdx, widthIdx, 5, Ui.threads());
+        DebugReport.log("Objects brain " + WorldBrain.RES_NAMES[resIdx] + " " + WorldBrain.WIDTH_NAMES[widthIdx] + ", " + brain.paramCount() + " parameters, " + ObjectViews.batchFor(resIdx, widthIdx) + " pairs per step");
         if (brainFile().exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(brainFile())))) { brain.load(in); } catch (Exception ignored) { }
         else if (shared != null) shared.startWorld(brain);   // a new Objects brain starts from the edges and textures Learn found
         synchronized (objLock) { for (Obj o : objects) o.emb = null; }
+        if (tooBig) { tooBig = false; learning = true; javax.swing.SwingUtilities.invokeLater(() -> { learnBtn.setText("Learning: on"); Ui.style(learnBtn, true); }); }
         running = true; worker = new Thread(this::loop, "objects"); worker.setPriority(Thread.NORM_PRIORITY - 1); worker.start();
     }
     void stopBrain(boolean save) {
         running = false; if (worker != null) try { worker.join(15000); } catch (InterruptedException ignored) { }
-        if (save && brain != null) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }
+        if (save && brain != null) try { BrainBackup.atomic(brainFile(), brain::save); } catch (Exception e) { DebugReport.log("could not save the Objects brain", e); }
         if (brain != null) brain.shutdown(); brain = null;
         if (shared != null) shared.shutdown(); shared = null;
     }
@@ -184,8 +193,9 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         markMask(ch.mask != null);
         long now = System.currentTimeMillis();
         if (teaching && now - lastTeach > 100) {
-            byte[] crop = ch.mask == null ? cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM)   // the reticle: centre half of the square
-                    : ch.lost ? null : ObjectMask.cutout(f, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null);   // only the chosen thing
+            int vs = VS;
+            byte[] crop = ch.mask == null ? cropBytes(f, n, n / 4f, n / 4f, n / 2f, vs)   // the reticle: centre half of the square
+                    : ch.lost ? null : ObjectMask.cutout(f, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), vs, null);   // only the chosen thing
             if (crop != null) { lastTeach = now; synchronized (objLock) { if (pending.size() < 120) pending.add(crop); } }
             else { lastTeach = now; droppedViews++; }
         }
@@ -212,7 +222,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
 
     // ------------------------------------------------------------------ learning + recognition
     private void loop() {
-        WorldBrain b = brain; final int B = 24; long t0 = System.currentTimeMillis(), s0 = b.steps(), lastRec = 0, lastEmb = 0;
+        WorldBrain b = brain; final int B = ObjectViews.batchFor(b.resIdx, b.widthIdx); long t0 = System.currentTimeMillis(), s0 = b.steps(), lastRec = 0, lastEmb = 0, lastSave = System.currentTimeMillis();
         Seg.KMeans km = new Seg.KMeans(5, 0.4f); String label = "", detail = ""; int[] regions = null;
         while (running) {
             long now = System.currentTimeMillis(); long avail; int n = R; synchronized (frameLock) { avail = fN; }
@@ -225,7 +235,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                         if (!objs.isEmpty() && rnd.nextFloat() < 0.25f) {
                             Obj o = objs.get(rnd.nextInt(objs.size())); byte[] va, vb;
                             synchronized (objLock) { if (o.views.size() < 2) { k--; fails++; continue; } va = o.views.get(rnd.nextInt(o.views.size())); vb = o.views.get(rnd.nextInt(o.views.size())); }
-                            xa[k] = augCrop(va, MEM, S); xb[k] = augCrop(vb, MEM, S);
+                            xa[k] = augCrop(va, ObjectViews.side(va), S); xb[k] = augCrop(vb, ObjectViews.side(vb), S);
                         } else {
                             long lo = Math.max(0, avail - MAXF + 2), hi = avail - 2; long i = lo + (long) (rnd.nextDouble() * (hi - lo)), j = Math.min(hi + 1, i + 1 + rnd.nextInt(30));
                             byte[] fa, fb; synchronized (frameLock) { fa = frames[(int) (i % MAXF)]; fb = frames[(int) (j % MAXF)]; }
@@ -237,21 +247,32 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                         }
                     }
                     boolean full = true; for (float[] q : xa) if (q == null) full = false;
-                    if (full) b.trainGlobal(xa, xb); else Thread.sleep(20);
+                    if (full) {
+                        try { b.trainGlobal(xa, xb); }
+                        catch (OutOfMemoryError oom) {   // big detail × big brain on a phone with little memory: stop learning, keep recognising
+                            learning = false; System.gc(); tooBig = true; javax.swing.SwingUtilities.invokeLater(() -> { learnBtn.setText("Learning: off"); Ui.style(learnBtn, false); });
+                            DebugReport.log("Objects brain " + WorldBrain.RES_NAMES[b.resIdx] + " " + WorldBrain.WIDTH_NAMES[b.widthIdx] + " ran out of memory; learning stopped");
+                        }
+                    } else Thread.sleep(20);
                 } else Thread.sleep(30);
 
+                if (now - lastSave > 120_000) {   // every 2 minutes, so a crash loses at most that much
+                    lastSave = now; final File bf = brainFile();
+                    try { BrainBackup.atomic(bf, b::save); } catch (Exception e) { DebugReport.log("periodic Objects save failed", e); }
+                }
                 if (now - lastEmb > 3000) {
                     lastEmb = now; List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                     for (Obj o : objs) { List<byte[]> vs; synchronized (objLock) { vs = new ArrayList<>(o.views); }
-                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), MEM, false); o.emb = em; }
+                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), ObjectViews.side(vs.get(k)), false); o.emb = em; }
                 }
                 if (now - lastRec > 150) {
                     lastRec = now; byte[] f; synchronized (frameLock) { f = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; }
                     if (f != null && f.length == n * n) {
                         Chosen ch = chosen;   // look through the mask when something is chosen (and followed), else the reticle
                         boolean masked = ch.mask != null && !ch.lost && ch.n == n;
-                        float[] q = masked ? embed(b, ObjectMask.cutout(ch.frame, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null), MEM, true)
-                                : embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM, true);
+                        int vs = VS;
+                        float[] q = masked ? embed(b, ObjectMask.cutout(ch.frame, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), vs, null), vs, true)
+                                : embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, vs), vs, true);
                         List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                         float best = -1, second = -1; String bn = "";
                         for (Obj o : objs) { float[][] em = o.emb; if (em == null) continue; float mx = -1;
@@ -284,18 +305,17 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
     // ------------------------------------------------------------------ persistence (same format as the phone's objects.bin)
     private void saveObjects() {
         synchronized (objLock) {
-            try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(new File(Ui.dir(), "objects.bin"))))) {
-                o.writeInt(0x0B1E); o.writeInt(objects.size());
-                for (Obj ob : objects) { o.writeUTF(ob.name); o.writeInt(ob.views.size()); for (byte[] v : ob.views) o.write(v); }
-            } catch (Exception ignored) { }
+            List<String> names = new ArrayList<>(); List<List<byte[]>> views = new ArrayList<>();
+            for (Obj ob : objects) { names.add(ob.name); views.add(new ArrayList<>(ob.views)); }
+            try { BrainBackup.atomic(new File(Ui.dir(), "objects.bin"), o -> ObjectViews.write(o, names, views)); }
+            catch (Exception e) { DebugReport.log("could not save taught objects", e); }
         }
     }
     private void loadObjects() {
         File f = new File(Ui.dir(), "objects.bin"); if (!f.exists()) return;
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) {
-            if (in.readInt() != 0x0B1E) return; int n = in.readInt();
-            synchronized (objLock) { for (int i = 0; i < n; i++) { Obj o = new Obj(); o.name = in.readUTF(); int v = in.readInt();
-                for (int k = 0; k < v; k++) { byte[] b = new byte[MEM * MEM]; in.readFully(b); o.views.add(b); } objects.add(o); } }
+            List<ObjectViews.Saved> got = ObjectViews.read(in); if (got == null) return;
+            synchronized (objLock) { for (ObjectViews.Saved sv : got) { Obj o = new Obj(); o.name = sv.name; o.views.addAll(sv.views); objects.add(o); } }
         } catch (Exception ignored) { }
     }
 
@@ -358,7 +378,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                 g.setColor(new Color(11, 17, 14, 210)); g.fillRoundRect(x0 + side / 2 - tw / 2 - 8, ry + rs + 8, tw + 16, 24, 10, 10);
                 g.setColor(Ui.SOFT); g.drawString(sub, x0 + side / 2 - tw / 2, ry + rs + 25); }
             g.setColor(Ui.MUTED);
-            g.drawString(String.format(Locale.US, "%s · %s brain · %,d learning steps · %.1f/s%s%s", cam.status, WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, learning ? " · learning from what it sees" : " · learning paused",
+            g.drawString(String.format(Locale.US, "%s · %s brain · %,d learning steps · %.1f/s%s%s", cam.status, WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, tooBig ? " · too big for this computer's memory: learning stopped, pick a smaller size" : learning ? " · learning from what it sees" : " · learning paused",
                     sharedNote()), 16, 20);
         }
     }

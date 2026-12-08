@@ -195,11 +195,11 @@ public final class SharedSightTest {
         SharedSight chosenB = SharedSight.load(dir, "brain_motion_", 1, 0);
         if (chosenB == null || !chosenB.name().equals("64 px Small")) { System.out.println("FAIL: did not lend the selected (untrained) Learn brain"); System.exit(1); }
         chosenB.shutdown();
-        for (int r = 2; r <= 3; r++) {   // 128 and 256 px brains look at the crop at 64 px
+        for (int r = 2; r <= 3; r++) {   // 128 and 256 px brains look at a 64 px crop at 64 px (and a 128 px crop at 128)
             Brain big = new Brain(r, 4, 3, 1);
             try (java.io.DataOutputStream o = new java.io.DataOutputStream(new java.io.FileOutputStream(new File(dir, "brain_motion_r" + r + "_w4.bin")))) { big.save(o); }
             SharedSight bs = SharedSight.load(dir, "brain_motion_", r, 4);
-            if (bs == null || bs.side != 64) { System.out.println("FAIL: did not lend the " + Brain.RES_NAMES[r] + " brain at 64 px"); System.exit(1); }
+            if (bs == null || bs.side != 128) { System.out.println("FAIL: did not lend the " + Brain.RES_NAMES[r] + " brain at up to 128 px"); System.exit(1); }
             byte[] view = SharedSight.crop(comp(objs[0][0], null), N, 0, 0, N, MEM);
             long tb = System.nanoTime(); float[] d1 = bs.describe(view, MEM, false); double ms = (System.nanoTime() - tb) / 1e6;
             float[] d2 = bs.describe(view, MEM, false), d3 = bs.describe(view.clone(), MEM, false);   // remembered, and described afresh
