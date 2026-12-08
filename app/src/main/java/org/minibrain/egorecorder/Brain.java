@@ -112,6 +112,10 @@ public final class Brain {
             if (NativeConv.OK) { float[] din = new float[ci * H * H]; NativeConv.bwd(P, g, off, bOff, ci, co, st, in, H, dout, din); return din; }
             return bwdJava(P, g, in, H, dout);
         }
+        /** Weight gradients only (for the first layer: nobody needs the gradient of the camera image). */
+        void bwdWeights(float[] P, float[] g, float[] in, int H, float[] dout) {
+            if (NativeConv.OK) NativeConv.bwd(P, g, off, bOff, ci, co, st, in, H, dout, null); else bwdJava(P, g, in, H, dout);
+        }
         float[] fwdJava(float[] P, float[] in, int H) {
             int Ho = H / st, Hp = H + 2; float[] pin = pad(in, ci, H); float[] out = new float[co * Ho * Ho];
             for (int o = 0; o < co; o++) {
@@ -244,7 +248,7 @@ public final class Brain {
                 float[] t0 = dEnc[k - 1]; for (int q = 0; q < t0.length; q++) t0[q] += dIn[q];
             }
             reluBack(dEnc[0], enc[0]);
-            cin.bwd(P, g, x, S, dEnc[0]);
+            cin.bwdWeights(P, g, x, S, dEnc[0]);
             return loss / n;
         }
     }
