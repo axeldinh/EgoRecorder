@@ -128,12 +128,52 @@ final class GpuBrain implements Trainer {
 
     /** One learning step on the GPU (same maths as Brain.train). Returns the most recent measured loss (refreshed every few steps). */
     public float train(float[][] xs, float[][] as, float[][] ys) {
+        boolean measure = ++sinceLoss >= LOSS_EVERY;
+        gradPass(xs, as, ys, measure);
+        adam(B);
+        if (measure) { sinceLoss = 0; gl.read(bLoss, lossTmp, B); float s = 0; for (float v : lossTmp) s += v; lastLoss = s / B; }
+        return lastLoss;
+    }
+
+    private int bG2 = -1; private float[] gCpu;
+    /**
+     * One learning step shared with the processor: the GPU works out the gradient of its B views while the processor
+     * (cpuShare, run on this thread meanwhile) works out the gradient of more views; the two are added on the GPU and
+     * Adam steps once for all of them. The parameters then come back to the CPU brain, which needs them for its next share.
+     * cpuShare fills the gradient sum into its array and returns its summed loss and view count {loss, views}.
+     * Returns the mean loss over all views.
+     */
+    public float trainShared(float[][] xs, float[][] as, float[][] ys, java.util.function.Function<float[], float[]> cpuShare) {
+        int np = br.P.length;
+        if (bG2 < 0) { bG2 = gl.buffer(np); gCpu = new float[np]; }
+        gradPass(xs, as, ys, true);                       // queued on the GPU; runs while the processor works below
+        gl.flush();
+        float[] lv = cpuShare.apply(gCpu);
+        gl.write(bG2, gCpu, np);
+        add(bG, bG2, np);
+        int views = B + (int) lv[1];
+        adam(views);
+        gl.read(bLoss, lossTmp, B); float s = 0; for (float v : lossTmp) s += v;
+        syncParams();
+        lastLoss = (s + lv[0]) / views; sinceLoss = 0;
+        return lastLoss;
+    }
+
+    /** Adam step from the summed gradient in bG, averaged over `views` */
+    private void adam(int views) {
+        int np = br.P.length;
+        br.t++;
+        float c1b = 1 - (float) Math.pow(0.9, br.t), c2b = 1 - (float) Math.pow(0.999, br.t);
+        gl.run(pAdam, new int[]{bP, bG, bM, bV}, new int[]{np, 0, 0, 0, 0, 0, 0, 0}, new float[]{br.lr, c1b, c2b, 1f / views}, groups(np));
+    }
+
+    /** forward + backward for the batch: summed gradient into bG (and per-view losses into bLoss if measure) */
+    private void gradPass(float[][] xs, float[][] as, float[][] ys, boolean measure) {
         final int S = br.S, L = br.L, C2 = br.C2, n = br.K * S * S;
         float[] x = new float[B * n], y = new float[B * n], a = new float[B * Brain.A];
         for (int b = 0; b < B; b++) { System.arraycopy(xs[b], 0, x, b * n, n); System.arraycopy(ys[b], 0, y, b * n, n); System.arraycopy(as[b], 0, a, b * Brain.A, Brain.A); }
         gl.write(bX, x, x.length); gl.write(bY, y, y.length); gl.write(bA, a, a.length);
         forward(B);
-        boolean measure = ++sinceLoss >= LOSS_EVERY;
         if (measure) gl.run(pLossS, new int[]{bOut, bY, bLoss}, new int[]{B, n, 0, 0, 0, 0, 0, 0}, null, B);
         gl.run(pLossG, new int[]{bOut, bY, bDOut}, new int[]{B * n, n, 0, 0, 0, 0, 0, 0}, null, groups(B * n));
         // ---------------- backward
@@ -159,12 +199,6 @@ final class GpuBrain implements Trainer {
         }
         reluBack(bDEnc[0], bEnc[0], size(0, B));
         convBack(br.cin, bX, S, bDEnc[0], -1, -1);
-        // ---------------- Adam
-        br.t++;
-        float c1b = 1 - (float) Math.pow(0.9, br.t), c2b = 1 - (float) Math.pow(0.999, br.t);
-        gl.run(pAdam, new int[]{bP, bG, bM, bV}, new int[]{np, 0, 0, 0, 0, 0, 0, 0}, new float[]{br.lr, c1b, c2b, 1f / B}, groups(np));
-        if (measure) { sinceLoss = 0; gl.read(bLoss, lossTmp, B); float s = 0; for (float v : lossTmp) s += v; lastLoss = s / B; }
-        return lastLoss;
     }
 
     /** the brain's prediction for one view + movement, computed on the GPU with the current parameters */
