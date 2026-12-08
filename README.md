@@ -37,6 +37,8 @@ Built by GitHub Actions on every push (`.github/workflows/build.yml`).
 
 Tests: `tests/run.sh` compiles the shared brain code and runs every test and benchmark in `tests/src` (also on every push and pull request, `.github/workflows/tests.yml`).
 
+- **Motion carried on, on the phone too** (`MotionAhead.aheadTurning`): as on the desktop, Learn's motion brain is shown each view pushed on along the motion it had since 0.2 s earlier, and learns what that push gets wrong. The phone turns, so the earlier view is first turned to the current viewpoint with the gyroscope and only what moved by itself is carried on; the turn correction then undoes the next turn as before (otherwise the turn would count twice: `tests/src/MotionAheadTurnTest.java`, error ×1000 on a steady turn 0.94 vs 0.80 for the turn correction alone, 19.9 if counted twice). Worked out on its own thread beside the camera (every other frame at 256 px); the blind twin and the copy and turn curves still use the plain view. Imagine (what-if turns and dreams) pushes each step by the motion between the last two views, starting from the live view 0.2 s before.
+
 ## MiniBrain for Windows and macOS (`desktop/`)
 
 The same brains, learning live from the computer's camera (download from the **desktop** release: `MiniBrain-Windows.zip`, `MiniBrain-macOS-AppleSilicon.dmg`, `MiniBrain-macOS-Intel.dmg`).

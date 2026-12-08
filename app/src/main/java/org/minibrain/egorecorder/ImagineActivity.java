@@ -64,12 +64,20 @@ public class ImagineActivity extends Activity implements SensorEventListener {
     private CameraManager camMgr; private CameraDevice camera; private CameraCaptureSession session; private ImageReader reader;
     private int sensorOrientation = 90; private HandlerThread camThread, brainThread; private Handler camHandler, brainHandler;
     private volatile float[] live;
+    /** recent live views with the gyroscope's total turn when each arrived, to find the view 0.2 s before (MotionAhead) */
+    private static final int RECENT = 24;
+    private final Object recentLock = new Object();
+    private final float[][] recentV = new float[RECENT][]; private final long[] recentT = new long[RECENT];
+    private final double[][] recentR = new double[RECENT][]; private long recentN = 0;
+    private final double[] gyroSum = new double[3];   // integrated gyroscope (rad), guarded by recentLock
     // sensors: gravity (low-passed accelerometer) and rotation since the view was frozen
     private SensorManager sens; private final float[] grav = {0, 9.81f, 0}; private long lastGyroT = 0;
     private volatile double turnedX = 0, turnedY = 0;
 
     // what-if state
-    private volatile float[] frozen, imagined; private volatile double targetYaw = 0, targetPitch = 0;
+    private volatile float[] frozen, imagined;
+    /** the view 0.2 s before the frozen one, already turned to its viewpoint (null if none) */
+    private volatile float[] frozenPrev; private volatile double targetYaw = 0, targetPitch = 0;
     // dream state
     private volatile float[][] dream; private volatile float[] dreamYaw, dreamPitch; private long dreamStart;
 
@@ -163,7 +171,29 @@ public class ImagineActivity extends Activity implements SensorEventListener {
 
     /** the Learn screen's turn correction: the brain learned to predict from the view already turned by the gyroscope */
     private float focal = 1f; private int signs = EgoWarp.DEFAULT_SIGNS;
-    private float[] step(float[] x, float[] a) { return brain.predict(EgoWarp.warp(x, S, focal, a, signs), a); }
+    /**
+     * One 0.2 s step, as on the Learn screen: x is first pushed on by what moved by itself since prevTurned (the view before
+     * it, already turned to x's viewpoint; null = no push), then turned by a, then the brain corrects it.
+     */
+    private float[] step(float[] x, float[] prevTurned, float[] a) {
+        float[] in = prevTurned != null && prevTurned.length == x.length ? MotionAhead.ahead(prevTurned, x, S) : x;
+        return brain.predict(EgoWarp.warp(in, S, focal, a, signs), a);
+    }
+
+    /** the live view about 0.2 s before the newest one, turned to the newest's viewpoint; null if there is none yet */
+    private float[] livePrevTurned() {
+        float[] v0 = null, v1 = null; double[] r0 = null, r1 = null;
+        synchronized (recentLock) {
+            if (recentN < 2) return null;
+            int last = (int) ((recentN - 1) % RECENT); long t1 = recentT[last]; v1 = recentV[last]; r1 = recentR[last];
+            long bd = Long.MAX_VALUE;
+            for (long q = recentN - 2; q >= Math.max(0, recentN - RECENT); q--) { int k = (int) (q % RECENT); long d = Math.abs(t1 - 200_000_000L - recentT[k]); if (d < bd) { bd = d; v0 = recentV[k]; r0 = recentR[k]; } }
+            if (bd > 60_000_000L) return null;
+        }
+        if (v0 == null || v1 == null || v0.length != v1.length) return null;
+        float[] a = new float[Brain.A]; for (int k = 0; k < 3; k++) a[k] = (float) ((r1[k] - r0[k]) * 4);
+        return EgoWarp.warp(v0, S, focal, a, signs);
+    }
 
     /** gravity in g, as the brain saw it while learning */
     private float[] gravity() { return new float[]{grav[0] / 9.81f, grav[1] / 9.81f, grav[2] / 9.81f}; }
@@ -171,13 +201,15 @@ public class ImagineActivity extends Activity implements SensorEventListener {
     /** chain 0.2 s predictions to imagine a turn of (pitch, yaw) radians; yaw < 0 = left. */
     private float[] imagineTurn(float[] start, double pitch, double yaw, float[] g) {
         int n = (int) Math.max(1, Math.ceil(Math.max(Math.abs(pitch), Math.abs(yaw)) / STEP_RAD));
-        float[] x = start.clone();
+        float[] x = start.clone(), prev = frozenPrev;
         for (int s = 0; s < n; s++) {
             float[] a = new float[Brain.A];
             a[0] = (float) (pitch / n * 4);      // rotation about the phone's x axis: + = looking up
             a[1] = (float) (-yaw / n * 4);       // rotation about the phone's y axis: + = turning left
             a[3] = g[0]; a[4] = g[1]; a[5] = g[2];
-            x = step(x, a);
+            float[] xNext = step(x, prev, a);
+            prev = EgoWarp.warp(x, S, focal, a, signs);   // this view, turned to the next one's viewpoint
+            x = xNext;
             for (int k = 0; k < x.length; k++) x[k] = Math.max(0, Math.min(1, x[k]));
         }
         return x;
@@ -193,23 +225,25 @@ public class ImagineActivity extends Activity implements SensorEventListener {
 
     private void freeze() {
         float[] l = live; if (l == null) return;
-        frozen = l.clone(); turnedX = 0; turnedY = 0; imagined = null;
+        frozen = l.clone(); frozenPrev = livePrevTurned(); turnedX = 0; turnedY = 0; imagined = null;
         actionBtn.setText("Freeze a new view"); imagine();
     }
 
     private void startDream() {
         final float[] l = live; if (l == null || brainHandler == null) return;
         actionBtn.setEnabled(false); actionBtn.setText("Dreaming…");
-        final float[] g = gravity();
+        final float[] g = gravity(); final float[] lp = livePrevTurned();
         brainHandler.post(() -> {
             float[][] fr = new float[DREAM_STEPS + 1][]; float[] py = new float[DREAM_STEPS + 1], pp = new float[DREAM_STEPS + 1];
-            fr[0] = l.clone(); double wy = 0, wp = 0, Y = 0, Pt = 0;
+            fr[0] = l.clone(); double wy = 0, wp = 0, Y = 0, Pt = 0; float[] prev = lp;   // the view before, turned to the current one
             for (int s = 1; s <= DREAM_STEPS; s++) {
                 wy = 0.85 * wy + rnd.nextGaussian() * 0.25; wy = Math.max(-0.9, Math.min(0.9, wy));       // a wandering head (rad/s)
                 wp = 0.8 * wp + rnd.nextGaussian() * 0.10 - 0.15 * Pt; wp = Math.max(-0.4, Math.min(0.4, wp));
                 double dy = wy * 0.2, dp = wp * 0.2; Y += dy; Pt += dp;
                 float[] a = new float[Brain.A]; a[0] = (float) (dp * 4); a[1] = (float) (-dy * 4); a[3] = g[0]; a[4] = g[1]; a[5] = g[2];
-                float[] x = step(fr[s - 1], a); for (int k = 0; k < x.length; k++) x[k] = Math.max(0, Math.min(1, x[k]));
+                // the motion between the last two imagined views pushes the next one, so movement carries on
+                float[] x = step(fr[s - 1], prev, a); for (int k = 0; k < x.length; k++) x[k] = Math.max(0, Math.min(1, x[k]));
+                prev = EgoWarp.warp(fr[s - 1], S, focal, a, signs);
                 fr[s] = x; py[s] = (float) Y; pp[s] = (float) Pt;
                 if (s % 5 == 0) { final int pc = 100 * s / DREAM_STEPS; runOnUiThread(() -> actionBtn.setText("Dreaming… " + pc + "%")); }
             }
@@ -230,7 +264,8 @@ public class ImagineActivity extends Activity implements SensorEventListener {
     @Override protected void onResume() {
         super.onResume();
         if (brain != null) brain.shutdown();
-        loadBrain(); frozen = imagined = null; dream = null; setMode(dreamMode);
+        loadBrain(); frozen = imagined = frozenPrev = null; dream = null; setMode(dreamMode);
+        synchronized (recentLock) { recentN = 0; }   // the detail may have changed: old views don't fit
         camThread = new HandlerThread("cam"); camThread.start(); camHandler = new Handler(camThread.getLooper());
         brainThread = new HandlerThread("imagine"); brainThread.start(); brainHandler = new Handler(brainThread.getLooper());
         Sensor a = sens.getDefaultSensor(Sensor.TYPE_ACCELEROMETER), gy = sens.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
@@ -283,14 +318,17 @@ public class ImagineActivity extends Activity implements SensorEventListener {
             int s = S; Image.Plane[] pl = im.getPlanes();
             byte[] b = Colour.fromYuv(pl[0].getBuffer(), pl[0].getRowStride(), pl[0].getPixelStride(), pl[1].getBuffer(), pl[1].getRowStride(), pl[1].getPixelStride(),
                     pl[2].getBuffer(), pl[2].getRowStride(), pl[2].getPixelStride(), im.getWidth(), im.getHeight(), sensorOrientation, s);
-            live = Colour.toF(b, s);
+            float[] v = Colour.toF(b, s); live = v;
+            synchronized (recentLock) { int k = (int) (recentN % RECENT); recentV[k] = v; recentT[k] = im.getTimestamp(); recentR[k] = gyroSum.clone(); recentN++; }
         } finally { im.close(); }
     }
 
     @Override public void onSensorChanged(SensorEvent e) {
         if (e.sensor.getType() == Sensor.TYPE_ACCELEROMETER) { for (int k = 0; k < 3; k++) grav[k] += 0.1f * (e.values[k] - grav[k]); }
         else {
-            if (lastGyroT != 0 && frozen != null) { double dt = (e.timestamp - lastGyroT) * 1e-9; turnedX += e.values[0] * dt; turnedY += e.values[1] * dt; }
+            if (lastGyroT != 0) { double dt = (e.timestamp - lastGyroT) * 1e-9;
+                synchronized (recentLock) { for (int k = 0; k < 3; k++) gyroSum[k] += e.values[k] * dt; }
+                if (frozen != null) { turnedX += e.values[0] * dt; turnedY += e.values[1] * dt; } }
             lastGyroT = e.timestamp;
         }
     }

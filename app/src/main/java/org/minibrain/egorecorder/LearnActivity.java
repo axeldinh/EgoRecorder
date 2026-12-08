@@ -87,6 +87,12 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private byte[][] frames = new byte[MAXF][];
     private final long[] frameT = new long[MAXF];
     private long fN = 0;
+    /** each view pushed on by what moved by itself since 0.2 s earlier (MotionAhead, the phone's own turn taken out first):
+     *  what the motion brain is shown; null until worked out (on its own thread, a frame or two behind the camera) */
+    private byte[][] ahead = new byte[MAXF][];
+    private Thread aheadThread;
+    /** frames below this index have had their pushed view worked out (or skipped) */
+    private volatile long aheadDone = 0;
     private volatile int S = 32;
 
     // ---- brains & training
@@ -376,7 +382,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             synchronized (frameLock) {
                 if (s != S) return;
                 int k = (int) (fN % MAXF);
-                frames[k] = f; frameT[k] = im.getTimestamp(); fN++;
+                frames[k] = f; frameT[k] = im.getTimestamp(); ahead[k] = null; fN++;
             }
         } finally { im.close(); }
     }
@@ -429,7 +435,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private void startBrains() {
         int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
         S = Brain.RES[resIdx];
-        synchronized (frameLock) { MAXF = maxFrames(S); frames = new byte[MAXF][]; fN = 0; }
+        synchronized (frameLock) { MAXF = maxFrames(S); frames = new byte[MAXF][]; ahead = new byte[MAXF][]; fN = 0; }
+        aheadDone = 0;
         motion = new Brain(resIdx, widthIdx, 1, threads); blind = new Brain(resIdx, widthIdx, 1, threads);
         memory = loadMemory();
         calib = new EgoWarp.Calib(getPreferences(MODE_PRIVATE).getInt("signs", EgoWarp.DEFAULT_SIGNS));
@@ -444,11 +451,46 @@ public class LearnActivity extends Activity implements SensorEventListener {
         trainer = new Thread(this::trainLoop, "trainer");
         trainer.setPriority(Thread.NORM_PRIORITY - 1);
         trainer.start();
+        aheadThread = new Thread(this::aheadLoop, "motion-ahead");
+        aheadThread.start();
+    }
+
+    /**
+     * Works out each new frame's pushed view (MotionAhead): the frame 0.2 s earlier is turned to this one's viewpoint by
+     * the gyroscope, the motion left is what moved by itself, and the frame is pushed on by it. Runs beside the camera
+     * so a slow frame never holds the camera up; if it falls behind it jumps to the newest frame (the skipped ones are
+     * not learned from). At 256 px every other frame is enough.
+     */
+    private void aheadLoop() {
+        final int s = S; long next = 0;
+        while (training) {
+            long n; synchronized (frameLock) { n = fN; }
+            if (n - next > 4) next = n - 1;
+            aheadDone = next;
+            if (next >= n) { try { Thread.sleep(5); } catch (InterruptedException e) { return; } continue; }
+            if (next < K || (s > 128 && (next & 1) == 1)) { next++; continue; }
+            byte[] cb, pb; long tc, tp;
+            synchronized (frameLock) {
+                if (S != s) return;
+                cb = frames[(int) (next % MAXF)]; pb = frames[(int) ((next - K) % MAXF)];
+                tc = frameT[(int) (next % MAXF)]; tp = frameT[(int) ((next - K) % MAXF)];
+            }
+            if (cb == null || pb == null || cb.length != Colour.bytes(s) || pb.length != cb.length || tc - tp > 400_000_000L || tc <= tp) { next++; continue; }
+            float[] a = action(tp, tc);
+            if (a == null) {   // the gyroscope hasn't caught up with this frame yet: wait a moment, unless frames pile up
+                if (n - next > 3) next++; else try { Thread.sleep(3); } catch (InterruptedException e) { return; }
+                continue;
+            }
+            byte[] ab = MotionAhead.toBytes(MotionAhead.aheadTurning(Colour.toF(pb, s), a, Colour.toF(cb, s), s, focal, calib.signs()), s);
+            synchronized (frameLock) { int k = (int) (next % MAXF); if (S == s && frames[k] == cb) ahead[k] = ab; }
+            next++;
+        }
     }
 
     private void stopBrains(boolean save) {
         training = false;
         if (trainer != null) { try { trainer.join(15000); } catch (InterruptedException ignored) { } }
+        if (aheadThread != null) { try { aheadThread.join(2000); } catch (InterruptedException ignored) { } }
         if (save && motion != null) { saveBrain(motion, "motion"); saveBrain(blind, "blind"); saveHistory(); saveMemory(); }
         if (motion != null) { motion.shutdown(); blind.shutdown(); }
         motion = blind = null;
@@ -655,16 +697,18 @@ public class LearnActivity extends Activity implements SensorEventListener {
             // ---- gather a batch of (view, movement, view 0.2 s later)
             // xs: the view as it was; xw: the same view turned the way the gyroscope says the phone turned (what the motion brain gets)
             final int Bt = shared ? B + bc : B;   // views this step (GPU's B + the processor's share)
+            // The motion brain gets each view pushed on by what moved by itself (MotionAhead), then turned (xw). The blind twin
+            // still gets the plain view (it has no sensors, and the push uses the gyroscope); the copy curve still copies xs.
             float[][] xs = new float[Bt][], xw = new float[Bt][], as = new float[Bt][], ys = new float[Bt][], zs = new float[Bt][];
-            int got = 0; long avail;
+            int got = 0, rep = 0; long avail;
             synchronized (frameLock) { avail = fN; }
             Reservoir mem = memory;
             if (!paused && avail > K + 30 && mem != null) {
                 // every new moment is offered once to long-term memory
-                for (long i = Math.max(offered + 1, avail - MAXF + 2); i <= avail - 1 - K; i++) {
+                for (long i = Math.max(offered + 1, avail - MAXF + 2); i <= avail - 1 - K && i < aheadDone; i++) {
                     byte[] xb, yb; long ti, tj;
                     synchronized (frameLock) {
-                        xb = frames[(int) (i % MAXF)]; yb = frames[(int) ((i + K) % MAXF)];
+                        xb = ahead[(int) (i % MAXF)]; yb = frames[(int) ((i + K) % MAXF)];   // memory keeps the pushed view
                         ti = frameT[(int) (i % MAXF)]; tj = frameT[(int) ((i + K) % MAXF)];
                     }
                     offered = i;
@@ -680,23 +724,24 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     xs[got] = x; ys[got] = y; as[got] = a; zs[got] = new float[Brain.A];
                     xw[got] = EgoWarp.warp(x, mo.S, focal, a, calib.signs()); got++;
                 }
+                rep = got;   // replayed views (stored already pushed): left out of the copy and turn curves
             }
             if (!paused && avail > K + 30) {
                 for (int tries = 0; tries < Bt * 4 && got < Bt; tries++) {
                     long lo = Math.max(0, avail - MAXF + 2), hi = avail - 1 - K;
                     if (hi <= lo) break;
                     long i = lo + (long) (rnd.nextDouble() * (hi - lo));
-                    byte[] xb, yb; long ti, tj;
+                    byte[] xb, pb, yb; long ti, tj;
                     synchronized (frameLock) {
-                        xb = frames[(int) (i % MAXF)]; yb = frames[(int) ((i + K) % MAXF)];
+                        xb = frames[(int) (i % MAXF)]; pb = ahead[(int) (i % MAXF)]; yb = frames[(int) ((i + K) % MAXF)];
                         ti = frameT[(int) (i % MAXF)]; tj = frameT[(int) ((i + K) % MAXF)];
                     }
-                    if (xb == null || yb == null || xb.length != Colour.bytes(mo.S) || tj - ti > 400_000_000L || tj <= ti) continue;
+                    if (xb == null || pb == null || yb == null || xb.length != Colour.bytes(mo.S) || pb.length != xb.length || tj - ti > 400_000_000L || tj <= ti) continue;
                     float[] x = toF(xb), y = toF(yb);
                     float[] a = action(ti, tj);
                     if (a == null) continue;
                     xs[got] = x; ys[got] = y; as[got] = a; zs[got] = new float[Brain.A];
-                    xw[got] = EgoWarp.warp(x, mo.S, focal, a, calib.signs()); got++;
+                    xw[got] = EgoWarp.warp(toF(pb), mo.S, focal, a, calib.signs()); got++;
                 }
             }
             if (got == Bt) {
@@ -731,9 +776,13 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     viewsM += Bt;
                 }
                 catch (Exception e) { blindExec.shutdownNow(); return; }   // brain was shut down (size switch / leaving the screen)
-                double lc = 0, lt = 0;
-                for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k], et = xw[b][k] - ys[b][k]; lc += e * e; lt += et * et; }
-                lc /= B * xs[0].length; lt /= B * xs[0].length;
+                // copy curve: copying the plain view; turn curve: the plain view turned by the gyroscope (the push left out, so
+                // both keep meaning what they meant). Fresh moments only: replayed ones were stored already pushed.
+                double lc = 0, lt = 0; int nc = 0;
+                for (int b = rep; b < B; b++) {
+                    float[] t = EgoWarp.warp(xs[b], mo.S, focal, as[b], calib.signs()); nc++;
+                    for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k], et = t[k] - ys[b][k]; lc += e * e; lt += et * et; } }
+                if (nc > 0) { lc /= nc * (double) xs[0].length; lt /= nc * (double) xs[0].length; } else { lc = eC; lt = eT; }
                 eT = eT == 0 ? lt : eT + 0.02 * (lt - eT);
                 // keep checking which way the gyroscope's axes map onto the image (a couple of moments per step: cheap)
                 for (int b = B - 1; b >= Math.max(0, B - 2); b--)   // the newest moments (the first ones may be replayed from long-term memory)
@@ -757,7 +806,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             if (nowMs - lastViz > 120) {
                 lastViz = nowMs;
                 Snap sn = new Snap();
-                long n; byte[] curB = null, oldB = null; float[] act0 = null;
+                long n; byte[] curB = null, oldB = null, oldA = null; float[] act0 = null;
                 synchronized (frameLock) {
                     n = fN;
                     for (long j = n - 1; j >= Math.max(K, n - 15) && curB == null; j--) {
@@ -765,14 +814,16 @@ public class LearnActivity extends Activity implements SensorEventListener {
                         if (c == null || o == null) continue;
                         long a = frameT[(int) (j % MAXF)], bb = frameT[(int) ((j - K) % MAXF)];
                         float[] act = action(bb, a);
-                        if (act != null && c.length == Colour.bytes(mo.S)) { curB = c; oldB = o; act0 = act; }
+                        if (act != null && c.length == Colour.bytes(mo.S)) { curB = c; oldB = o; oldA = ahead[(int) ((j - K) % MAXF)]; act0 = act; }
                     }
                 }
                 if (curB != null) {
                     float[] cur = toF(curB), old = toF(oldB);
                     float[] Rt = EgoWarp.rotation(act0, calib.signs());
                     float[] oldTurned = EgoWarp.warp(old, mo.S, focal, Rt, null);
-                    try { sn.imagined = gm != null ? gm.predict(oldTurned, act0) : mo.predict(oldTurned, act0); } catch (RuntimeException e) { return; }
+                    // the brain is shown the pushed view, turned (as it learns); the outlines below still use the plain one
+                    float[] shown = oldA != null && oldA.length == oldB.length ? EgoWarp.warp(toF(oldA), mo.S, focal, Rt, null) : oldTurned;
+                    try { sn.imagined = gm != null ? gm.predict(shown, act0) : mo.predict(shown, act0); } catch (RuntimeException e) { return; }
                     sn.now = cur;
                     sn.surprise = Colour.surprise(sn.imagined, cur, mo.S);
                     ParallaxSeg.Result pr = pseg.update(oldTurned, cur, mo.S, focal, Rt);   // needs no trained brain

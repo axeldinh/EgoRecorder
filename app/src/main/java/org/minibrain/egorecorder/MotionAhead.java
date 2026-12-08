@@ -79,6 +79,16 @@ public final class MotionAhead {
         return o;
     }
 
+    /**
+     * For a camera that turns (the phone): prev is first turned to cur's viewpoint by the gyroscope's rotation between them
+     * (aPrevToCur, the brain's action for prev → cur, as {@link EgoWarp} reads it), so only what moves by itself is measured
+     * and carried on. The phone's own next turn is then undone by EgoWarp as before; without this, the turn just made would
+     * be carried on as if the scene moved, and counted twice.
+     */
+    public static float[] aheadTurning(float[] prev, float[] aPrevToCur, float[] cur, int S, float focal, int signs) {
+        return ahead(EgoWarp.warp(prev, S, focal, aPrevToCur, signs), cur, S);
+    }
+
     /** Same, on stored views (Colour bytes); returns stored bytes. */
     public static byte[] ahead(byte[] prev, byte[] cur, int S) { return toBytes(ahead(Colour.toF(prev, S), Colour.toF(cur, S), S), S); }
 
