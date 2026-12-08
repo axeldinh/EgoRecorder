@@ -9,12 +9,12 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-/** The shared look: bottom tab bar between the four screens, pill buttons and a screen header. */
+/** The shared look: bottom tab bar between the three screens, pill buttons and a screen header. */
 final class Nav {
     static final int BG = 0xFF0B110E, PANEL = 0xFF16201B, PILL = 0xFF22302A, ACCENT = 0xFF3BE37F, ON_ACCENT = 0xFF062014, MUTED = 0xFF9FB1A6;
-    static final String[] TABS = {"Learn", "Objects", "Imagine", "Record"};
-    static final String[] ICONS = {"◉", "◈", "☁", "●"};
-    static final Class<?>[] SCREENS = {LearnActivity.class, ObjectsActivity.class, ImagineActivity.class, MainActivity.class};
+    static final String[] TABS = {"Learn", "Objects", "Imagine"};
+    static final String[] ICONS = {"◉", "◈", "☁"};
+    static final Class<?>[] SCREENS = {LearnActivity.class, ObjectsActivity.class, ImagineActivity.class};
 
     /** Bottom tab bar; tapping another tab brings that screen to the front without stacking copies. */
     static LinearLayout bar(Activity a, int current) {

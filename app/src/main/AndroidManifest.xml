@@ -4,7 +4,6 @@
     <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="true" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <application android:label="EgoRecorder" android:icon="@drawable/ic_launcher" android:allowBackup="false" android:largeHeap="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity android:name=".LearnActivity" android:exported="true" android:screenOrientation="portrait"
@@ -17,8 +16,6 @@
         <activity android:name=".ObjectsActivity" android:exported="false" android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustPan" />
         <activity android:name=".ImagineActivity" android:exported="false" android:screenOrientation="portrait"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
-        <activity android:name=".MainActivity" android:exported="false" android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|keyboardHidden" />
     </application>
 </manifest>
