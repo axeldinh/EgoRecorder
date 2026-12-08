@@ -528,7 +528,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             GpuApi g = null;
             try {
                 g = new AndroidGpu(); GpuBrain gb = new GpuBrain(br, g, B, k);
-                int n = br.S * br.S; Random rr = new Random(1);
+                int n = br.K * br.S * br.S; Random rr = new Random(1);
                 float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
                 for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = rr.nextFloat(); ys[b][q] = rr.nextFloat(); }
                 gb.train(xs, as, ys); g.finish();
@@ -548,7 +548,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         GpuApi g = null; int t0 = br.t;
         try {
             g = new AndroidGpu(); ProfGpu pg = new ProfGpu(g); GpuBrain gb = new GpuBrain(br, pg, B, kind);
-            int n = br.S * br.S; Random rr = new Random(1);
+            int n = br.K * br.S * br.S; Random rr = new Random(1);
             float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
             for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = rr.nextFloat(); ys[b][q] = rr.nextFloat(); }
             gb.train(xs, as, ys); pg.reset();
@@ -579,7 +579,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 Brain br = new Brain(ri, wi, 1, Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1)));
                 Bench k = bench(br, B);
                 // CPU: one batch, timed
-                int n = br.S * br.S; float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
+                int n = br.K * br.S * br.S; float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
                 long s0 = System.nanoTime(); br.train(xs, as, ys); double cpu = B / ((System.nanoTime() - s0) / 1e9);
                 if (k.best >= 0) getPreferences(MODE_PRIVATE).edit().putString("kern_r" + ri + "_w" + wi, GpuBrain.KIND_NAMES[k.best]).apply();
                 sb.append(String.format(Locale.US, "%-6s %-5s %4.0f · %4.0f · %4.0f · %4.0f%n", Brain.RES_NAMES[ri], Brain.WIDTH_NAMES[wi], k.sps[0], k.sps[1], k.sps[2], cpu));
@@ -599,7 +599,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     /** Compares the GPU gradients with the verified CPU engine on a random batch; returns null if they agree. */
     private static String gpuSelfTest(Brain b, GpuBrain g, int B) {
-        Random r = new Random(5); int n = b.S * b.S;
+        Random r = new Random(5); int n = b.K * b.S * b.S;
         float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
         for (int i = 0; i < B; i++) { for (int k = 0; k < n; k++) { xs[i][k] = r.nextFloat(); ys[i][k] = r.nextFloat(); } for (int k = 0; k < Brain.A; k++) as[i][k] = (float) r.nextGaussian() * 0.3f; }
         float[] gc = new float[b.P.length];

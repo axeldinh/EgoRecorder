@@ -185,7 +185,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
     }
 
     static String selfTest(Brain b, Trainer g, int B) {
-        Random r = new Random(5); int n = b.S * b.S;
+        Random r = new Random(5); int n = b.K * b.S * b.S;
         float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
         for (int i = 0; i < B; i++) for (int k = 0; k < n; k++) { xs[i][k] = r.nextFloat(); ys[i][k] = r.nextFloat(); }
         float[] gc = new float[b.P.length];
