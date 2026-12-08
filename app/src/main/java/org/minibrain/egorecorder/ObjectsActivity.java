@@ -59,7 +59,9 @@ import java.util.Random;
 
 /**
  * Objects: teach the phone a thing by holding the button while you move around it; it then recognises it from
- * other sides. Meanwhile it keeps learning, without labels, that views seen close together in time belong together
+ * other sides. By default it looks at the reticle (the centre half of the view); with "Paint" you colour the thing in
+ * instead, and that mask follows it as you move (ObjectMask): teaching stores, and recognition looks at, only what is
+ * inside the mask, cut out around it (on synthetic cluttered scenes: 28% instead of 15%, tests/src/ObjectMaskTest.java). Meanwhile it keeps learning, without labels, that views seen close together in time belong together
  * (temporal contiguity), which is how it builds descriptions that stay stable across viewpoints.
  */
 public class ObjectsActivity extends Activity {
@@ -70,7 +72,7 @@ public class ObjectsActivity extends Activity {
     private Overlay overlay;
     private TextView status;
     private LinearLayout shelf;
-    private Button teachBtn, regionsBtn, learnBtn;
+    private Button teachBtn, regionsBtn, learnBtn, paintBtn, notBtn, clearBtn;
     private Button[] resBtns = new Button[2];
 
     private CameraManager camMgr; private CameraDevice camera; private CameraCaptureSession session; private ImageReader reader;
@@ -97,7 +99,15 @@ public class ObjectsActivity extends Activity {
     private final List<Obj> objects = new ArrayList<>();
     private final List<byte[]> pending = new ArrayList<>();
 
-    static final class Snap { String label = "", detail = ""; float score; int[] regions; float[] heard; int K = 5; long steps; double sps; String msg = "Point at something and hold the button to teach it."; }
+    static final class Snap { String label = "", detail = ""; float score; int[] regions; float[] heard; int K = 5; long steps; double sps; String msg = "Point at something and hold the button to teach it, or Paint it first."; }
+
+    // ---- the chosen object (ObjectMask): painted on the overlay, followed on the camera thread; guarded by itself
+    private final ObjectMask om = new ObjectMask();
+    private volatile int paintMode = 0;          // 0 off, 1 paint the object, 2 paint "not this"
+    private volatile float[] lastGrey;           // the latest view at the mask's grid, for painting
+    /** the latest view with the mask that goes with it (mask null: none chosen) */
+    static final class Chosen { byte[] frame; int n; boolean[] mask; boolean lost; }
+    private volatile Chosen chosen = new Chosen();
     private volatile Snap snap = new Snap();
     private final Random rnd = new Random();
 
@@ -116,6 +126,7 @@ public class ObjectsActivity extends Activity {
         FrameLayout pv = new FrameLayout(this);
         preview = new TextureView(this); pv.addView(preview, new FrameLayout.LayoutParams(w, w * 4 / 3));
         overlay = new Overlay(this); pv.addView(overlay, new FrameLayout.LayoutParams(w, w * 4 / 3));
+        overlay.setOnTouchListener((v, e) -> onPaintTouch(e));
         root.addView(pv, new LinearLayout.LayoutParams(w, 0, 1));
 
         status = new TextView(this); status.setTextColor(0xFFB9CDC0); status.setTextSize(12); status.setPadding(24, 6, 24, 0);
@@ -138,6 +149,15 @@ public class ObjectsActivity extends Activity {
         bottom.addView(regionsBtn, new LinearLayout.LayoutParams(0, 150, 1));
         bottom.addView(learnBtn, new LinearLayout.LayoutParams(0, 150, 1));
         root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout row2 = new LinearLayout(this); row2.setPadding(16, 0, 16, 12);
+        paintBtn = pill("Paint: off"); notBtn = pill("Not this"); clearBtn = pill("Clear mask");
+        paintBtn.setOnClickListener(v -> setPaint(paintMode == 1 ? 0 : 1));
+        notBtn.setOnClickListener(v -> setPaint(paintMode == 2 ? 0 : 2));
+        clearBtn.setOnClickListener(v -> { synchronized (om) { om.clear(); } setPaint(0); });
+        row2.addView(paintBtn, new LinearLayout.LayoutParams(0, 120, 1.3f));
+        row2.addView(notBtn, new LinearLayout.LayoutParams(0, 120, 1));
+        row2.addView(clearBtn, new LinearLayout.LayoutParams(0, 120, 1));
+        root.addView(row2, new LinearLayout.LayoutParams(-1, -2));
         root.addView(Nav.bar(this, 1), new LinearLayout.LayoutParams(-1, -2));
         setContentView(root);
 
@@ -145,6 +165,28 @@ public class ObjectsActivity extends Activity {
         resIdx = getPreferences(MODE_PRIVATE).getInt("res", 0);
         markRes();
         loadObjects(); refreshShelf();
+    }
+
+    /** 0: off, 1: painting the object, 2: painting "not this" (both on the overlay, over the analysed square) */
+    private void setPaint(int mode) {
+        paintMode = mode;
+        paintBtn.setText(mode == 1 ? "Paint: on" : "Paint: off");
+        GradientDrawable a = new GradientDrawable(); a.setCornerRadius(60); a.setColor(mode == 1 ? 0xFF3BE37F : 0xFF22302A); paintBtn.setBackground(a); paintBtn.setTextColor(mode == 1 ? 0xFF062014 : Color.WHITE);
+        GradientDrawable b = new GradientDrawable(); b.setCornerRadius(60); b.setColor(mode == 2 ? 0xFFFF4FA3 : 0xFF22302A); notBtn.setBackground(b);
+        overlay.postInvalidate();
+    }
+    /** a finger at (x, y) on the overlay paints with a brush ~2 cells wide (of 32 across the square) */
+    private boolean onPaintTouch(MotionEvent e) {
+        int mode = paintMode; if (mode == 0) return false;
+        float W = overlay.getWidth(), top = (overlay.getHeight() - W) / 2; float[] g = lastGrey; if (g == null || W <= 0) return true;
+        boolean[] p = new boolean[ObjectMask.N * ObjectMask.N];
+        for (int h = 0; h <= e.getHistorySize(); h++) {
+            float x = h < e.getHistorySize() ? e.getHistoricalX(h) : e.getX(), y = h < e.getHistorySize() ? e.getHistoricalY(h) : e.getY();
+            ObjectMask.brush(p, x / W * ObjectMask.N, (y - top) / W * ObjectMask.N, 1.8f);
+        }
+        synchronized (om) { om.paint(p, g, mode == 1); }
+        overlay.postInvalidate();
+        return true;
     }
 
     private Button pill(String t) {
@@ -245,6 +287,7 @@ public class ObjectsActivity extends Activity {
             public void onSurfaceTextureUpdated(SurfaceTexture s) { } });
     }
     @Override protected void onPause() {
+        synchronized (om) { om.clear(); } chosen = new Chosen();   // the view will have moved on by the time we're back
         stopMic();
         stopBrain(true);
         try { if (session != null) session.close(); } catch (Exception ignored) { }
@@ -311,11 +354,16 @@ public class ObjectsActivity extends Activity {
         try {
             int n = R; byte[] f = square(im, n);
             synchronized (frameLock) { if (n != R) return; frames[(int) (fN % MAXF)] = f; frameT[(int) (fN % MAXF)] = SystemClock.elapsedRealtimeNanos(); fN++; }
+            // follow the chosen object (every frame, so the motion between views stays small)
+            float[] g = ObjectMask.grey(f, n); lastGrey = g;
+            Chosen ch = new Chosen(); ch.frame = f; ch.n = n;
+            synchronized (om) { om.track(g); boolean[] mk = om.mask(); ch.mask = mk == null ? null : mk.clone(); ch.lost = om.lost; }
+            chosen = ch;
             long now = SystemClock.elapsedRealtime();
             if (teaching && now - lastTeach > 100) {
-                lastTeach = now;
-                byte[] c = cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM);   // the reticle: centre half of the square
-                synchronized (objLock) { if (pending.size() < 120) pending.add(c); }
+                byte[] c = ch.mask == null ? cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM)   // the reticle: centre half of the square
+                        : ch.lost ? null : ObjectMask.cutout(f, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null);   // only the chosen thing
+                if (c != null) { lastTeach = now; synchronized (objLock) { if (pending.size() < 120) pending.add(c); } }
             }
         } finally { im.close(); }
     }
@@ -426,7 +474,10 @@ public class ObjectsActivity extends Activity {
                 if (now - lastRec > 150) {
                     lastRec = now; byte[] f; synchronized (frameLock) { f = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; }
                     if (f != null && f.length == n * n) {
-                        float[] q = embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM, true);
+                        Chosen ch = chosen;   // look through the mask when something is chosen (and followed), else the reticle
+                        boolean masked = ch.mask != null && !ch.lost && ch.n == n;
+                        float[] q = masked ? embed(b, ObjectMask.cutout(ch.frame, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null), MEM, true)
+                                : embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM, true);
                         List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                         float best = -1, second = -1; String bn = "";
                         for (Obj o : objs) { float[][] em = o.emb; if (em == null) continue; float mx = -1;
@@ -451,7 +502,10 @@ public class ObjectsActivity extends Activity {
                     final String hearing = !micOn ? " · not listening (microphone off)" : ah.steps() == 0 ? " · listening" :
                             String.format(Locale.US, " · hearing: matches sights to sounds %.1f× better than chance", ah.lastAcc * BA);
                     double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
-                    s.msg = teaching ? "Teaching: " + pending.size() + " views — move slowly around it" : null;
+                    Chosen cs = chosen;
+                    s.msg = teaching ? (cs.mask != null && cs.lost ? "Lost it — move back slowly so the mask finds it again" : "Teaching: " + pending.size() + " views — move slowly around it")
+                            : paintMode == 1 ? "Colour the thing in with your finger" : paintMode == 2 ? "Paint over what isn't part of it"
+                            : cs.mask != null && cs.lost ? "Lost the painted thing — point back at it, or Clear mask" : null;
                     snap = s; overlay.postInvalidate();
                     runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s · %s engine%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, NativeConv.OK ? "native" : "Java",
                             (learning ? " · learning from what you look at" : " · learning paused") + hearing + sharedNote())));
@@ -499,10 +553,24 @@ public class ObjectsActivity extends Activity {
                     p.setStyle(Paint.Style.FILL); p.setColor(((int) (150 * a) << 24) | 0xFF9A1F);
                     cv.drawRect((k % WorldBrain.G) * cs, top + (k / WorldBrain.G) * cs, (k % WorldBrain.G + 1) * cs, top + (k / WorldBrain.G + 1) * cs, p); }
                 p.setColor(0xFFFFC08A); p.setTextSize(12 * d); cv.drawText("Orange: where the sound seems to come from", 10 * d, top - 8 * d, p); }
-            RectF r = new RectF(W / 4, top + W / 4, W * 3 / 4, top + W * 3 / 4);
             boolean known = s.label.length() > 0 && !s.label.equals("?");
-            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(4 * d); p.setColor(teaching ? 0xFFE0245E : known ? 0xFF3BE37F : 0xCCFFFFFF);
-            cv.drawRoundRect(r, 18 * d, 18 * d, p);
+            Chosen ch = chosen; RectF r;
+            if (ch.mask != null) {   // the chosen thing: its cells, its outline, and the square that is looked at
+                float cs = W / ObjectMask.N; int N = ObjectMask.N; boolean[] mk = ch.mask;
+                int fill = ch.lost ? 0x55FF9A1F : teaching ? 0x55E0245E : 0x553BE37F, line = ch.lost ? 0xFFFF9A1F : teaching ? 0xFFE0245E : 0xFF3BE37F;
+                p.setStyle(Paint.Style.FILL); p.setColor(fill);
+                for (int k = 0; k < mk.length; k++) if (mk[k]) cv.drawRect((k % N) * cs, top + (k / N) * cs, (k % N + 1) * cs, top + (k / N + 1) * cs, p);
+                p.setColor(line); p.setStrokeWidth(2.5f * d);
+                for (int k = 0; k < mk.length; k++) { if (!mk[k]) continue; int x = k % N, y = k / N; float x0 = x * cs, y0 = top + y * cs;
+                    if (x == 0 || !mk[k - 1]) cv.drawLine(x0, y0, x0, y0 + cs, p); if (x == N - 1 || !mk[k + 1]) cv.drawLine(x0 + cs, y0, x0 + cs, y0 + cs, p);
+                    if (y == 0 || !mk[k - N]) cv.drawLine(x0, y0, x0 + cs, y0, p); if (y == N - 1 || !mk[k + N]) cv.drawLine(x0, y0 + cs, x0 + cs, y0 + cs, p); }
+                float[] bx = ObjectMask.box(mk, 0.1f); r = new RectF(bx[0] * W, top + bx[1] * W, (bx[0] + bx[2]) * W, top + (bx[1] + bx[2]) * W);
+            } else {
+                r = new RectF(W / 4, top + W / 4, W * 3 / 4, top + W * 3 / 4);
+                p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(4 * d); p.setColor(teaching ? 0xFFE0245E : known ? 0xFF3BE37F : 0xCCFFFFFF);
+                cv.drawRoundRect(r, 18 * d, 18 * d, p);
+            }
+            if (paintMode != 0) { p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.5f * d); p.setColor(paintMode == 1 ? 0x993BE37F : 0x99FF4FA3); cv.drawRect(0, top, W, top + W, p); }
             p.setStyle(Paint.Style.FILL);
             String big = teaching ? "Teaching…" : s.label;
             if (big.length() > 0) { p.setTextSize(26 * d); p.setFakeBoldText(true); float tw = p.measureText(big);

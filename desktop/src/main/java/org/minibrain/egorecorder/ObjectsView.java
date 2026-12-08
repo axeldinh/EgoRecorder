@@ -42,11 +42,20 @@ import java.util.Random;
  * it from other sides. Same method as the phone: in the background the brain keeps learning, without labels,
  * that views seen close together in time belong together (temporal contiguity, VICReg with an expander);
  * recognition compares the reticle with every taught view using learned features plus a small pixel template.
+ * With "Paint" you colour the thing in with the mouse instead (right button: "not this"); the mask follows it as it
+ * moves (ObjectMask), and teaching stores, and recognition looks at, only what is inside it.
  */
 final class ObjectsView extends JPanel implements Webcam.Listener {
     static final int MEM = 64, MAXF = 600;
     private final Webcam cam;
     private final JButton teachBtn = Ui.pill("Hold to teach (or hold Space)", false), learnBtn = Ui.pill("Learning: on", true), regionsBtn = Ui.pill("Regions: off", false);
+    private final JButton paintBtn = Ui.pill("Paint: off", false), notBtn = Ui.pill("Not this", false), clearBtn = Ui.pill("Clear mask", false);
+    // the chosen object (ObjectMask): painted with the mouse, followed on the camera thread; guarded by itself
+    private final ObjectMask om = new ObjectMask();
+    private volatile int paintMode = 0;          // 0 off, 1 paint the object, 2 paint "not this"
+    private volatile float[] lastGrey;
+    static final class Chosen { byte[] frame; int n; boolean[] mask; boolean lost; }
+    private volatile Chosen chosen = new Chosen();
     private final JComboBox<String> res = new JComboBox<>(WorldBrain.RES_NAMES);
     private final JPanel shelf = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 6));
     private final View view = new View();
@@ -67,7 +76,10 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         resIdx = Math.min(WorldBrain.RES.length - 1, Ui.PREFS.getInt("objres", 1));
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 8)); bar.setBackground(Ui.PANEL);
         teachBtn.setBackground(Ui.RED);
-        bar.add(teachBtn); bar.add(learnBtn); bar.add(regionsBtn); bar.add(Ui.label("Detail", Ui.MUTED, 12)); bar.add(res);
+        bar.add(teachBtn); bar.add(paintBtn); bar.add(notBtn); bar.add(clearBtn); bar.add(learnBtn); bar.add(regionsBtn);
+        paintBtn.addActionListener(e -> setPaint(paintMode == 1 ? 0 : 1));
+        notBtn.addActionListener(e -> setPaint(paintMode == 2 ? 0 : 2));
+        clearBtn.addActionListener(e -> { synchronized (om) { om.clear(); } setPaint(0); }); bar.add(Ui.label("Detail", Ui.MUTED, 12)); bar.add(res);
         res.setSelectedIndex(resIdx);
         res.addActionListener(e -> { int r = res.getSelectedIndex(); if (r == resIdx) return; boolean was = active; if (was) stopBrain(true); resIdx = r; Ui.PREFS.putInt("objres", r); if (was) startBrain(); });
         teachBtn.addMouseListener(new MouseAdapter() {
@@ -80,6 +92,19 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         JScrollPane sp = new JScrollPane(shelf); sp.setBorder(BorderFactory.createEmptyBorder()); sp.setPreferredSize(new Dimension(100, 112)); sp.getViewport().setBackground(Ui.BG);
         add(bar, BorderLayout.NORTH); add(view, BorderLayout.CENTER); add(sp, BorderLayout.SOUTH);
         loadObjects(); refreshShelf();
+    }
+
+    private void setPaint(int mode) {
+        paintMode = mode; paintBtn.setText(mode == 1 ? "Paint: on" : "Paint: off"); Ui.style(paintBtn, mode == 1); Ui.style(notBtn, mode == 2); view.repaint();
+    }
+    /** the mouse at (x, y) in the view paints with a brush ~2 cells wide (of 32 across the square); right button: "not this" */
+    private void paintAt(MouseEvent e) {
+        int mode = SwingUtilities.isRightMouseButton(e) ? 2 : paintMode; if (mode == 0) return;
+        float[] g = lastGrey; int[] sq = view.square(); if (g == null || sq[2] <= 0) return;
+        boolean[] p = new boolean[ObjectMask.N * ObjectMask.N];
+        ObjectMask.brush(p, (e.getX() - sq[0]) / (float) sq[2] * ObjectMask.N, (e.getY() - sq[1]) / (float) sq[2] * ObjectMask.N, 1.8f);
+        synchronized (om) { om.paint(p, g, mode == 1); }
+        view.repaint();
     }
 
     void startTeach() { if (teaching || !active) return; synchronized (objLock) { pending.clear(); } teaching = true; teachBtn.setText("Turn it slowly…"); }
@@ -121,7 +146,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
 
     // ------------------------------------------------------------------ lifecycle
     void resume() { if (active) return; active = true; cam.addListener(this); startBrain(); }
-    void pause() { if (!active) return; active = false; teaching = false; cam.removeListener(this); stopBrain(true); }
+    void pause() { if (!active) return; active = false; teaching = false; cam.removeListener(this); stopBrain(true); synchronized (om) { om.clear(); } chosen = new Chosen(); }
     private File brainFile() { return new File(Ui.dir(), "objbrain_r" + resIdx + ".bin"); }
     private void startBrain() {
         R = 2 * WorldBrain.RES[resIdx];
@@ -143,8 +168,17 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
     @Override public void onFrame(Webcam c, long t) {
         int n = R; byte[] f = Webcam.greySquare(c.latest(), n); if (f == null) return;
         synchronized (frameLock) { if (n != R) return; frames[(int) (fN % MAXF)] = f; fN++; }
+        // follow the chosen object (every frame, so the motion between views stays small)
+        float[] g = ObjectMask.grey(f, n); lastGrey = g;
+        Chosen ch = new Chosen(); ch.frame = f; ch.n = n;
+        synchronized (om) { om.track(g); boolean[] mk = om.mask(); ch.mask = mk == null ? null : mk.clone(); ch.lost = om.lost; }
+        chosen = ch;
         long now = System.currentTimeMillis();
-        if (teaching && now - lastTeach > 100) { lastTeach = now; byte[] crop = cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM); synchronized (objLock) { if (pending.size() < 120) pending.add(crop); } }
+        if (teaching && now - lastTeach > 100) {
+            byte[] crop = ch.mask == null ? cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM)   // the reticle: centre half of the square
+                    : ch.lost ? null : ObjectMask.cutout(f, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null);   // only the chosen thing
+            if (crop != null) { lastTeach = now; synchronized (objLock) { if (pending.size() < 120) pending.add(crop); } }
+        }
     }
 
     // ------------------------------------------------------------------ image helpers (same as the phone)
@@ -204,7 +238,10 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                 if (now - lastRec > 150) {
                     lastRec = now; byte[] f; synchronized (frameLock) { f = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; }
                     if (f != null && f.length == n * n) {
-                        float[] q = embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM, true);
+                        Chosen ch = chosen;   // look through the mask when something is chosen (and followed), else the reticle
+                        boolean masked = ch.mask != null && !ch.lost && ch.n == n;
+                        float[] q = masked ? embed(b, ObjectMask.cutout(ch.frame, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null), MEM, true)
+                                : embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM, true);
                         List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                         float best = -1, second = -1; String bn = "";
                         for (Obj o : objs) { float[][] em = o.emb; if (em == null) continue; float mx = -1;
@@ -223,7 +260,10 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                     Snap s = new Snap(); s.label = label; s.detail = detail; s.regions = regions; s.steps = b.steps();
                     double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
                     int np; synchronized (objLock) { np = pending.size(); }
-                    s.msg = teaching ? "Teaching: " + np + " views, turn it slowly" : null;
+                    Chosen cs = chosen;
+                    s.msg = teaching ? (cs.mask != null && cs.lost ? "Lost it — turn it back slowly so the mask finds it again" : "Teaching: " + np + " views, turn it slowly")
+                            : paintMode == 1 ? "Colour the thing in with the mouse (right button: not this)" : paintMode == 2 ? "Paint over what isn't part of it"
+                            : cs.mask != null && cs.lost ? "Lost the painted thing — show it again, or Clear mask" : null;
                     snap = s; view.repaint();
                 }
             } catch (RuntimeException e) { return; } catch (InterruptedException e) { return; }
@@ -251,11 +291,20 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
     // ------------------------------------------------------------------ drawing
     static final Color[] COL = {new Color(59, 227, 127, 102), new Color(255, 79, 163, 102), new Color(88, 200, 255, 102), new Color(255, 195, 77, 102), new Color(180, 140, 255, 102)};
     final class View extends JPanel {
-        View() { setBackground(Ui.BG); new javax.swing.Timer(50, e -> { if (active) repaint(); }).start(); }
+        View() {
+            setBackground(Ui.BG); new javax.swing.Timer(50, e -> { if (active) repaint(); }).start();
+            MouseAdapter ma = new MouseAdapter() {
+                @Override public void mousePressed(MouseEvent e) { paintAt(e); }
+                @Override public void mouseDragged(MouseEvent e) { paintAt(e); }
+            };
+            addMouseListener(ma); addMouseMotionListener(ma);
+        }
+        /** where the analysed square is drawn: {x0, y0, side} */
+        int[] square() { int W = getWidth(), H = getHeight(), side = Math.min(W - 40, H - 70); return new int[] {(W - side) / 2, 34, side}; }
         @Override protected void paintComponent(Graphics g0) {
             super.paintComponent(g0); Graphics2D g = (Graphics2D) g0; Ui.smooth(g);
             Snap s = snap; BufferedImage live = cam.latest(); int W = getWidth(), H = getHeight();
-            int side = Math.min(W - 40, H - 70); int x0 = (W - side) / 2, y0 = 34;
+            int[] sq = square(); int side = sq[2], x0 = sq[0], y0 = sq[1];
             g.setColor(Color.BLACK); g.fillRect(x0, y0, side, side);
             if (live != null) {   // the analysed centre square of the camera, enlarged
                 int lw = live.getWidth(), lh = live.getHeight(), ls = Math.min(lw, lh);
@@ -266,8 +315,22 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                 for (int k = 0; k < s.regions.length; k++) { g.setColor(COL[s.regions[k] % COL.length]); g.fillRect((int) (x0 + (k % WorldBrain.G) * cs), (int) (y0 + (k / WorldBrain.G) * cs), (int) Math.ceil(cs), (int) Math.ceil(cs)); } }
             int rx = x0 + side / 4, ry = y0 + side / 4, rs = side / 2;
             boolean known = s.label.length() > 0 && !s.label.equals("?");
-            g.setStroke(new BasicStroke(4)); g.setColor(teaching ? Ui.RED : known ? Ui.ACCENT : new Color(255, 255, 255, 200));
-            g.drawRoundRect(rx, ry, rs, rs, 24, 24);
+            Chosen ch = chosen;
+            if (ch.mask != null) {   // the chosen thing: its cells, its outline; the label goes over the square around it
+                int N = ObjectMask.N; float cs = side / (float) N; boolean[] mk = ch.mask;
+                Color line = ch.lost ? new Color(255, 154, 31) : teaching ? Ui.RED : Ui.ACCENT;
+                g.setColor(new Color(line.getRed(), line.getGreen(), line.getBlue(), 85));
+                for (int k = 0; k < mk.length; k++) if (mk[k]) g.fillRect((int) (x0 + (k % N) * cs), (int) (y0 + (k / N) * cs), (int) Math.ceil(cs), (int) Math.ceil(cs));
+                g.setColor(line); g.setStroke(new BasicStroke(2.5f));
+                for (int k = 0; k < mk.length; k++) { if (!mk[k]) continue; int x = k % N, y = k / N; int ax = (int) (x0 + x * cs), ay = (int) (y0 + y * cs), bx = (int) (x0 + (x + 1) * cs), by = (int) (y0 + (y + 1) * cs);
+                    if (x == 0 || !mk[k - 1]) g.drawLine(ax, ay, ax, by); if (x == N - 1 || !mk[k + 1]) g.drawLine(bx, ay, bx, by);
+                    if (y == 0 || !mk[k - N]) g.drawLine(ax, ay, bx, ay); if (y == N - 1 || !mk[k + N]) g.drawLine(ax, by, bx, by); }
+                float[] bx = ObjectMask.box(mk, 0.1f); rx = (int) (x0 + bx[0] * side); ry = (int) (y0 + bx[1] * side); rs = (int) (bx[2] * side);
+            } else {
+                g.setStroke(new BasicStroke(4)); g.setColor(teaching ? Ui.RED : known ? Ui.ACCENT : new Color(255, 255, 255, 200));
+                g.drawRoundRect(rx, ry, rs, rs, 24, 24);
+            }
+            if (paintMode != 0) { g.setStroke(new BasicStroke(1.5f)); g.setColor(paintMode == 1 ? new Color(59, 227, 127, 150) : new Color(255, 79, 163, 150)); g.drawRect(x0, y0, side, side); }
             String big = teaching ? "Teaching…" : s.label;
             if (big.length() > 0) { g.setFont(Ui.BASE.deriveFont(Font.BOLD, 26f)); int tw = g.getFontMetrics().stringWidth(big);
                 g.setColor(new Color(11, 17, 14, 210)); g.fillRoundRect(x0 + side / 2 - tw / 2 - 14, ry - 50, tw + 28, 40, 14, 14);
