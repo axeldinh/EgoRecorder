@@ -257,6 +257,17 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 .setPositiveButton("Erase", (d, x) -> { settings.dismiss(); resetBrain(); }).setNegativeButton("Cancel", null).show());
         r4.addView(speed, cell()); r4.addView(fresh, cell());
         box.addView(r4);
+        box.addView(section("Brains", "Saved every 2 minutes and when you leave. Uninstalling the app erases them, so keep a backup."));
+        LinearLayout r6 = new LinearLayout(this);
+        Button bk = Nav.pill(this, "Back up brains", false); bk.setOnClickListener(v -> { settings.dismiss(); backUpBrains(); });
+        Button rs = Nav.pill(this, "Restore brains", false); rs.setOnClickListener(v -> { settings.dismiss(); pickBackup(); });
+        r6.addView(bk, cell()); r6.addView(rs, cell()); box.addView(r6);
+        TextView bh = new TextView(this); bh.setTextColor(Nav.MUTED); bh.setTextSize(11); bh.setPadding(6, 4, 6, 8);
+        long ab = getPreferences(MODE_PRIVATE).getLong("auto_backup_at", 0);
+        bh.setText("A backup also goes to Downloads/EgoRecorder/EgoRecorder-brains-auto.zip on its own, at most every 6 hours"
+                + (ab > 0 ? " (last: " + new java.text.SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(new java.util.Date(ab)) + ")" : "")
+                + ". Restore puts back every brain and taught object from a backup.");
+        box.addView(bh);
         LinearLayout r5 = new LinearLayout(this);
         Button dbg = Nav.pill(this, "Save debug report", false); dbg.setOnClickListener(v -> { settings.dismiss(); saveDebugReport(); });
         r5.addView(dbg, cell()); box.addView(r5);
@@ -267,6 +278,81 @@ public class LearnActivity extends Activity implements SensorEventListener {
         settings = new android.app.AlertDialog.Builder(this).setView(sv).create();
         settings.show();
     }
+    // ================================================================== backups (BrainBackup)
+    static final int PICK_BACKUP = 42;
+    /** Writes a backup zip of every saved brain to Downloads/EgoRecorder; reuses `uri` when given (overwrites it), else
+     *  makes a new file. Returns the file's Uri. Call with the brains saved. */
+    private android.net.Uri writeBackup(String name, android.net.Uri uri) throws java.io.IOException {
+        if (uri != null) {
+            try (java.io.OutputStream o = getContentResolver().openOutputStream(uri, "wt")) { if (o != null) { BrainBackup.zip(getFilesDir(), new BufferedOutputStream(o), "EgoRecorder"); return uri; } }
+            catch (Exception e) { /* deleted, or made by an earlier install of the app: make a new one */ }
+        }
+        android.content.ContentValues cv = new android.content.ContentValues();
+        cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+        cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+        cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/EgoRecorder");
+        android.net.Uri u = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+        if (u == null) throw new java.io.IOException("Downloads refused the file");
+        try (java.io.OutputStream o = getContentResolver().openOutputStream(u)) { BrainBackup.zip(getFilesDir(), new BufferedOutputStream(o), "EgoRecorder"); }
+        return u;
+    }
+    /** "Back up brains": saves the brains, writes a dated backup, offers to share it. */
+    private void backUpBrains() {
+        stopBrains(true);
+        new Thread(() -> {
+            String err = null; android.net.Uri u = null; String name = BrainBackup.fileName("EgoRecorder");
+            try { u = writeBackup(name, null); DebugReport.log("brains backed up: " + name); } catch (Exception e) { err = e.getMessage(); DebugReport.log("backup failed", e); }
+            final String fe = err; final android.net.Uri fu = u;
+            runOnUiThread(() -> {
+                startBrains();
+                if (fe != null) { android.widget.Toast.makeText(this, "Backup failed: " + fe, android.widget.Toast.LENGTH_LONG).show(); return; }
+                new android.app.AlertDialog.Builder(this).setTitle("Brains backed up").setMessage("Downloads/EgoRecorder/" + name + "\n\nKeep it somewhere safe (or share it to your computer or cloud) before uninstalling the app.")
+                        .setPositiveButton("Share", (d, x) -> startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("application/zip")
+                                .putExtra(Intent.EXTRA_STREAM, fu).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Send brains backup")))
+                        .setNegativeButton("Done", null).show();
+            });
+        }, "backup").start();
+    }
+    /** At most every 6 hours, when leaving Learn (brains just saved): refresh Downloads/EgoRecorder/EgoRecorder-brains-auto.zip. */
+    private void autoBackup() {
+        final android.content.SharedPreferences p = getPreferences(MODE_PRIVATE);
+        long now = System.currentTimeMillis();
+        if (now - p.getLong("auto_backup_at", 0) < 6 * 3600_000L) return;
+        p.edit().putLong("auto_backup_at", now).apply();
+        new Thread(() -> {
+            try {
+                String us = p.getString("auto_backup_uri", null);
+                android.net.Uri u = writeBackup("EgoRecorder-brains-auto.zip", us == null ? null : android.net.Uri.parse(us));
+                p.edit().putString("auto_backup_uri", u.toString()).apply();
+                DebugReport.log("automatic brains backup written");
+            } catch (Exception e) { DebugReport.log("automatic backup failed", e); }
+        }, "auto-backup").start();
+    }
+    /** "Restore brains": pick a backup zip (any folder, Drive, …). */
+    private void pickBackup() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"});
+        try { startActivityForResult(i, PICK_BACKUP); }
+        catch (Exception e) { android.widget.Toast.makeText(this, "No file picker on this phone", android.widget.Toast.LENGTH_LONG).show(); }
+    }
+    @Override protected void onActivityResult(int rc, int res, Intent data) {
+        super.onActivityResult(rc, res, data);
+        if (rc != PICK_BACKUP || res != RESULT_OK || data == null || data.getData() == null) return;
+        final android.net.Uri u = data.getData();
+        new android.app.AlertDialog.Builder(this).setTitle("Restore brains from this backup?")
+                .setMessage("Brains, memories and taught objects in the backup replace the ones of the same size here. Others are kept.")
+                .setPositiveButton("Restore", (d, x) -> {
+                    stopBrains(true);
+                    new Thread(() -> {
+                        String msg;
+                        try (java.io.InputStream in = getContentResolver().openInputStream(u)) { int n = BrainBackup.restore(in, getFilesDir()); msg = "Restored " + n + " files."; DebugReport.log("restored " + n + " files from a backup"); }
+                        catch (Exception e) { msg = "Restore failed: " + e.getMessage(); DebugReport.log("restore failed", e); }
+                        final String m = msg;
+                        runOnUiThread(() -> { startBrains(); android.widget.Toast.makeText(this, m, android.widget.Toast.LENGTH_LONG).show(); });
+                    }, "restore").start();
+                }).setNegativeButton("Cancel", null).show();
+    }
+
     /** Builds a debug report (DebugReport) off the UI thread, saves it to Downloads/EgoRecorder and offers to share it. */
     private void saveDebugReport() {
         android.widget.Toast.makeText(this, "Saving debug report…", android.widget.Toast.LENGTH_SHORT).show();
@@ -347,6 +433,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     @Override protected void onPause() {
         stopBrains(true);
+        autoBackup();
         sensMgr.unregisterListener(this);
         try { if (session != null) session.close(); } catch (Exception ignored) { }
         if (camera != null) camera.close();
@@ -582,16 +669,16 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     private void saveBrain(Brain b, String kind) {
         if (!b.finite()) return;   // never overwrite a good saved brain with one whose learning blew up
-        try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile(kind))))) { b.save(o); }
-        catch (Exception ignored) { }
+        try { BrainBackup.atomic(brainFile(kind), b::save); }
+        catch (Exception e) { DebugReport.log("could not save the " + kind + " brain", e); }
     }
 
     private void saveHistory() {
         Snap s = snap;
-        try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile("history"))))) {
+        try { BrainBackup.atomic(brainFile("history"), o -> {
             o.writeInt(s.hCopy.length);
             for (float[] arr : new float[][]{s.hCopy, s.hBlind, s.hMotion}) for (float x : arr) o.writeFloat(x);
-        } catch (Exception ignored) { }
+        }); } catch (Exception ignored) { }
     }
 
     private float[][] loadHistory() {
@@ -612,7 +699,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     }
     private void saveMemory() {
         Reservoir r = memory; if (r == null) return;
-        try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile("memory"))))) { r.save(o); }
+        try { BrainBackup.atomic(brainFile("memory"), r::save); }
         catch (Exception ignored) { }
     }
 
@@ -745,7 +832,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     private void trainSteps(final int B, GpuBrain gm, String engine, Brain mo, Brain bl, Snap prev, double eC, double eB, double eM, long steps, long t0, long s0,
                             float[] hC, float[] hB, float[] hM, String msg, java.util.concurrent.ExecutorService blindExec) {
-        long lastViz = 0, lastHist = 0; double eT = 0; boolean calSaved = false;
+        long lastViz = 0, lastHist = 0, lastSave = System.currentTimeMillis(); double eT = 0; boolean calSaved = false;
         final Guard gMo = new Guard(mo), gBl = new Guard(bl);   // if learning blows up (NaN), go back to the last good copy and slow down
         final ParallaxSeg pseg = new ParallaxSeg(6);   // outlines of things from motion parallax; a fresh one per run (detail change, New brain, resume)
         // With the twin off, the processor would sit idle while the GPU learns: it takes a share of every batch instead (both work out
@@ -860,6 +947,11 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 if (steps % 10 == 0 || nowMs - lastHist > 2000) {
                     lastHist = nowMs;
                     hC = append(hC, (float) eC); hB = append(hB, (float) eB); hM = append(hM, (float) eM);
+                }
+                // save every 2 minutes while learning, so a crash or the phone closing the app loses at most that much
+                if (nowMs - lastSave > 120_000) {
+                    lastSave = nowMs;
+                    try { if (gm != null) gm.syncAll(); saveBrain(mo, "motion"); saveHistory(); } catch (RuntimeException e) { DebugReport.log("periodic save failed", e); }
                 }
             } else {
                 if (paused) msg = "Learning paused. Its memory of the last minute is kept.";

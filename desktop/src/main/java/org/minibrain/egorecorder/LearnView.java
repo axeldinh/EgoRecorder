@@ -151,7 +151,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         training = false;
         if (trainer != null) try { trainer.join(20000); } catch (InterruptedException ignored) { }
         if (brain != null && save) {
-            if (brain.finite()) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }   // never overwrite a good brain with a blown-up one
+            if (brain.finite()) try { BrainBackup.atomic(brainFile(), brain::save); } catch (Exception e) { DebugReport.log("could not save the brain", e); }   // never overwrite a good brain with a blown-up one
             Snap s = snap;
             try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(historyFile())))) {
                 o.writeInt(s.hCopy.length); for (float v : s.hCopy) o.writeFloat(v); for (float v : s.hBrain) o.writeFloat(v);
@@ -268,7 +268,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
     }
 
     private void body(Brain br, Trainer gb, int B, String engine) {
-        Snap prev = snap; double eC = prev.eCopy, eB = prev.eBrain; long steps = br.steps(), s0 = steps, t0 = System.currentTimeMillis(), lastViz = 0, lastHist = 0;
+        Snap prev = snap; double eC = prev.eCopy, eB = prev.eBrain; long steps = br.steps(), s0 = steps, t0 = System.currentTimeMillis(), lastViz = 0, lastHist = 0, lastSave = System.currentTimeMillis();
         float[] hC = prev.hCopy, hB = prev.hBrain; String msg = prev.msg; float[] zero = new float[Brain.A];
         float[][] dream = null; long dreamStart = 0;
         final Guard guard = new Guard(br);   // if learning blows up (NaN), go back to the last good copy and slow down
@@ -324,6 +324,10 @@ final class LearnView extends JPanel implements Webcam.Listener {
                     double al = eC == 0 ? 1 : steps - s0 < 30 ? 0.3 : 0.02;
                     eC += al * (lc - eC); eB += al * (lb - eB); steps++; trained = true; msg = null;
                     if (steps % 10 == 0 || now - lastHist > 2000) { lastHist = now; hC = append(hC, (float) eC); hB = append(hB, (float) eB); }
+                    if (now - lastSave > 120_000) {   // every 2 minutes, so a crash loses at most that much
+                        lastSave = now;
+                        try { if (gb != null) gb.syncAll(); if (br.finite()) BrainBackup.atomic(brainFile(), br::save); } catch (Exception e) { DebugReport.log("periodic save failed", e); }
+                    }
                 }
             }
             if (!trained) {

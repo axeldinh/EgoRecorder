@@ -28,7 +28,7 @@ public final class WorldBrain {
     public static final int G = 8;                    // description grid
     public static final int[] RES = Brain.RES;
     public static final String[] RES_NAMES = Brain.RES_NAMES;
-    public static final int[][] WIDTHS = {{8, 16, 16}, {16, 32, 32}, {24, 48, 48}};   // C1, C2, D
+    public static final int[][] WIDTHS = {{8, 16, 16}, {16, 32, 32}, {24, 48, 48}, {32, 64, 64}, {48, 96, 96}};   // C1, C2, D (same C1, C2 as Brain's sizes)
     public static final String[] WIDTH_NAMES = Brain.WIDTH_NAMES;
     static final float LAM = 25f, MU = 25f, NU = 1f;
 

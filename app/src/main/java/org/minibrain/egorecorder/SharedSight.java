@@ -38,12 +38,13 @@ public final class SharedSight {
     /** weight of the borrowed description against Objects' own deep features (both normalised) */
     public static float W = 1f;
 
-    /** side the encoder looks at the crop at: the brain's own detail, at most 64 px */
+    /** largest side the encoder looks at a crop at: the brain's own detail, at most 128 px. A crop is looked at at its own
+     *  side within that (at least 64 px): 64 px views as before, 128 px views (taught at 128/256 px) in more detail. */
     final int side;
     /** raw descriptions (before centring) of taught views, by array identity; dropped with the view */
     private final java.util.Map<byte[], float[]> raw = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
-    SharedSight(Brain b) { this.b = b; S = b.S; side = Math.min(S, 64); C = b.C2 + b.C2; mean = new float[C]; }
+    SharedSight(Brain b) { this.b = b; S = b.S; side = Math.min(S, 128); C = b.C2 + b.C2; mean = new float[C]; }
 
     /** Learning steps of the borrowed brain (for the status line). */
     public int steps() { return b.steps(); }
@@ -109,7 +110,7 @@ public final class SharedSight {
     }
     /** the encoder's pooled core (and the level above it) for a grey view, before centring */
     float[] rawDescribe(byte[] grey, int gside) {
-        int H = side, n = H * H, K = b.K; float[] x = new float[K * n];
+        int H = Math.min(side, Math.max(64, gside)), n = H * H, K = b.K; float[] x = new float[K * n];
         for (int y = 0; y < H; y++) for (int xx = 0; xx < H; xx++) x[y * H + xx] = sample(grey, gside, (xx + 0.5f) * gside / H - 0.5f, (y + 0.5f) * gside / H - 0.5f) / 255f;
         for (int k = n; k < K * n; k++) x[k] = 0.5f;
         float[] e = b.cin.fwd(b.P, x, H); Brain.relu(e);

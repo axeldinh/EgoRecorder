@@ -65,7 +65,6 @@ import java.util.Random;
  * (temporal contiguity), which is how it builds descriptions that stay stable across viewpoints.
  */
 public class ObjectsActivity extends Activity {
-    static final int MEM = 64;           // stored crop size (px) for taught views
     static final int MAXF = 600;         // remembered frames (~20 s)
 
     private TextureView preview;
@@ -73,7 +72,7 @@ public class ObjectsActivity extends Activity {
     private TextView status;
     private LinearLayout shelf;
     private Button teachBtn, regionsBtn, learnBtn, notBtn, clearBtn;
-    private Button[] resBtns = new Button[2];
+    private Button sizeBtn;
 
     private CameraManager camMgr; private CameraDevice camera; private CameraCaptureSession session; private ImageReader reader;
     private int sensorOrientation = 90;
@@ -88,12 +87,16 @@ public class ObjectsActivity extends Activity {
     private AudioHead audio; private Thread mic; private volatile boolean micOn = false;
     private volatile int R = 64;          // stored frame side (= 2·S)
 
-    private volatile int resIdx = 0;
+    private volatile int resIdx = 0, widthIdx = 1;
+    /** side taught views are stored at for the current detail (ObjectViews.viewSide); each stored view keeps its own */
+    private volatile int VS = 64;
     private volatile SharedSight shared;   // the Learn screen's brain, lent for recognition (null until Learn has trained one)
     private WorldBrain brain; private Thread worker; private volatile boolean running = false;
+    /** learning ran out of memory at this detail and size */
+    private volatile boolean tooBig = false;
     private volatile boolean learning = true, showRegions = false, teaching = false;
 
-    // taught objects (guarded by objLock): name + views (MEM×MEM bytes)
+    // taught objects (guarded by objLock): name + views (side×side bytes, see ObjectViews)
     static final class Obj { String name; List<byte[]> views = new ArrayList<>(); float[][] emb; }
     private final Object objLock = new Object();
     private final List<Obj> objects = new ArrayList<>();
@@ -120,7 +123,7 @@ public class ObjectsActivity extends Activity {
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(0xFF0B110E);
 
         LinearLayout top = new LinearLayout(this); top.setPadding(16, 12, 16, 8);
-        for (int i = 0; i < 2; i++) { final int ri = i; Button bt = pill(WorldBrain.RES_NAMES[i]); bt.setOnClickListener(v -> switchRes(ri)); resBtns[i] = bt; top.addView(bt, new LinearLayout.LayoutParams(0, 110, 1)); }
+        sizeBtn = pill(""); sizeBtn.setOnClickListener(v -> showSizes()); top.addView(sizeBtn, new LinearLayout.LayoutParams(-1, 110));
         root.addView(Nav.header(this, "Objects", "Hold to teach an object while moving around it; it then recognises it from new angles"));
         root.addView(top, new LinearLayout.LayoutParams(-1, -2));
 
@@ -162,7 +165,8 @@ public class ObjectsActivity extends Activity {
         setContentView(root);
 
         camMgr = (CameraManager) getSystemService(CAMERA_SERVICE);
-        resIdx = getPreferences(MODE_PRIVATE).getInt("res", 0);
+        resIdx = Math.max(0, Math.min(WorldBrain.RES.length - 1, getPreferences(MODE_PRIVATE).getInt("res", 0)));
+        widthIdx = Math.max(0, Math.min(WorldBrain.WIDTHS.length - 1, getPreferences(MODE_PRIVATE).getInt("width", 1)));
         markRes();
         loadObjects(); refreshShelf();
     }
@@ -201,10 +205,28 @@ public class ObjectsActivity extends Activity {
         Button bt = new Button(this); bt.setText(t); bt.setAllCaps(false); bt.setTextSize(13); bt.setTextColor(Color.WHITE);
         GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60); g.setColor(0xFF22302A); bt.setBackground(g); return bt;
     }
-    private void markRes() {
-        for (int i = 0; i < 2; i++) { GradientDrawable g = new GradientDrawable(); g.setCornerRadius(60); g.setColor(i == resIdx ? 0xFF3BE37F : 0xFF22302A);
-            resBtns[i].setBackground(g); resBtns[i].setTextColor(i == resIdx ? 0xFF062014 : Color.WHITE); }
+    private void markRes() { sizeBtn.setText("Objects brain: " + WorldBrain.RES_NAMES[resIdx] + " · " + WorldBrain.WIDTH_NAMES[widthIdx] + "  ⚙"); }
+    /** Detail (32–256 px) and size (Small–Giant) of the Objects brain; each combination keeps its own saved brain. */
+    private void showSizes() {
+        LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(36, 24, 36, 12);
+        final AlertDialog[] dlg = new AlertDialog[1];
+        TextView h1 = new TextView(this); h1.setText("Detail"); h1.setTextColor(Color.WHITE); h1.setTextSize(15); box.addView(h1);
+        LinearLayout r1 = new LinearLayout(this);
+        for (int i = 0; i < WorldBrain.RES.length; i++) { final int ri = i; Button bt = Nav.pill(this, WorldBrain.RES_NAMES[i], i == resIdx);
+            bt.setOnClickListener(v -> { dlg[0].dismiss(); switchSize(ri, widthIdx); }); r1.addView(bt, cell()); }
+        box.addView(r1);
+        TextView h2 = new TextView(this); h2.setText("Brain size"); h2.setTextColor(Color.WHITE); h2.setTextSize(15); h2.setPadding(0, 18, 0, 0); box.addView(h2);
+        for (int row = 0; row < 2; row++) { LinearLayout r = new LinearLayout(this);
+            for (int i = row * 3; i < Math.min(WorldBrain.WIDTHS.length, row * 3 + 3); i++) { final int wi = i; Button bt = Nav.pill(this, WorldBrain.WIDTH_NAMES[i], i == widthIdx);
+                bt.setOnClickListener(v -> { dlg[0].dismiss(); switchSize(resIdx, wi); }); r.addView(bt, cell()); }
+            box.addView(r); }
+        TextView hint = new TextView(this); hint.setTextColor(0xFF9FB1A6); hint.setTextSize(11); hint.setPadding(6, 12, 6, 8);
+        hint.setText("More detail and bigger brains see more but learn more slowly (Objects learns on the processor). Each combination keeps its own brain; taught objects are kept for all of them. From 128 px, new views are stored in more detail.");
+        box.addView(hint);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this); sv.addView(box);
+        dlg[0] = new AlertDialog.Builder(this).setView(sv).create(); dlg[0].show();
     }
+    private LinearLayout.LayoutParams cell() { LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, -2, 1); l.setMargins(6, 6, 6, 6); return l; }
 
     private void askName() {
         final List<byte[]> views; synchronized (objLock) { views = new ArrayList<>(pending); pending.clear(); }
@@ -232,7 +254,7 @@ public class ObjectsActivity extends Activity {
             if (copy.isEmpty()) { TextView t = new TextView(this); t.setText("Nothing taught yet."); t.setTextColor(0xFF9FB1A6); shelf.addView(t); return; }
             for (Obj o : copy) {
                 LinearLayout c = new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL); c.setPadding(8, 0, 8, 0); c.setGravity(Gravity.CENTER_HORIZONTAL);
-                ImageView iv = new ImageView(this); iv.setImageBitmap(gray(o.views.get(o.views.size() / 2), MEM)); iv.setScaleType(ImageView.ScaleType.FIT_XY);
+                ImageView iv = new ImageView(this); byte[] mid = o.views.get(o.views.size() / 2); iv.setImageBitmap(gray(mid, ObjectViews.side(mid))); iv.setScaleType(ImageView.ScaleType.FIT_XY);
                 c.addView(iv, new LinearLayout.LayoutParams(130, 130));
                 TextView t = new TextView(this); t.setText(o.name + " · " + o.views.size()); t.setTextColor(Color.WHITE); t.setTextSize(11); c.addView(t);
                 c.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Forget “" + o.name + "”?")
@@ -369,8 +391,9 @@ public class ObjectsActivity extends Activity {
             chosen = ch; markMask(ch.mask != null);
             long now = SystemClock.elapsedRealtime();
             if (teaching && now - lastTeach > 100) {
-                byte[] c = ch.mask == null ? cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM)   // the reticle: centre half of the square
-                        : ch.lost ? null : ObjectMask.cutout(f, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null);   // only the chosen thing
+                int vs = VS;
+                byte[] c = ch.mask == null ? cropBytes(f, n, n / 4f, n / 4f, n / 2f, vs)   // the reticle: centre half of the square
+                        : ch.lost ? null : ObjectMask.cutout(f, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), vs, null);   // only the chosen thing
                 if (c != null) { lastTeach = now; synchronized (objLock) { if (pending.size() < 120) pending.add(c); } }
                 else { lastTeach = now; droppedViews++; }
             }
@@ -398,16 +421,17 @@ public class ObjectsActivity extends Activity {
     float[] embed(WorldBrain b, byte[] crop, int cropSide, boolean live) { return SharedSight.embed(b, crop, cropSide, shared, live); }
 
     // ================================================================== brain
-    private File brainFile() { return new File(getFilesDir(), "objbrain_r" + resIdx + ".bin"); }
-    private File audioFile() { return new File(getFilesDir(), "objaudio_r" + resIdx + ".bin"); }
+    private File brainFile() { return new File(getFilesDir(), ObjectViews.file("objbrain", resIdx, widthIdx)); }
+    private File audioFile() { return new File(getFilesDir(), ObjectViews.file("objaudio", resIdx, widthIdx)); }
     private void startBrain() {
         int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
-        R = 2 * WorldBrain.RES[resIdx];
+        R = ObjectViews.frameSide(resIdx); VS = ObjectViews.viewSide(resIdx);
         synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
         // the brain the Learn screen is set to (same Detail and Brain size; null if it was never saved)
         android.content.SharedPreferences lp = getSharedPreferences(LearnActivity.class.getSimpleName(), MODE_PRIVATE);
         shared = SharedSight.load(getFilesDir(), "brain_motion_", lp.getInt("res", 0), lp.getInt("width", 1));
-        brain = new WorldBrain(resIdx, 1, 5, threads);
+        brain = new WorldBrain(resIdx, widthIdx, 5, threads);
+        DebugReport.log("Objects brain " + WorldBrain.RES_NAMES[resIdx] + " " + WorldBrain.WIDTH_NAMES[widthIdx] + ", " + brain.paramCount() + " parameters, " + ObjectViews.batchFor(resIdx, widthIdx) + " pairs per step");
         File f = brainFile();
         if (f.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) { brain.load(in); } catch (Exception ignored) { }
         else if (shared != null) shared.startWorld(brain);   // a new Objects brain starts from the edges and textures Learn found
@@ -415,23 +439,25 @@ public class ObjectsActivity extends Activity {
         File fa = audioFile();
         if (fa.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(fa)))) { if (!audio.load(in)) audio = new AudioHead(brain.D, WorldBrain.G * WorldBrain.G, 11); } catch (Exception ignored) { }
         synchronized (objLock) { for (Obj o : objects) o.emb = null; }
+        if (tooBig) { tooBig = false; learning = true; runOnUiThread(() -> learnBtn.setText("Learning: on")); }
         running = true; worker = new Thread(this::loop, "objects"); worker.setPriority(Thread.NORM_PRIORITY - 1); worker.start();
     }
     private void stopBrain(boolean save) {
         running = false; if (worker != null) try { worker.join(15000); } catch (InterruptedException ignored) { }
-        if (save && brain != null) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }
+        if (save && brain != null) try { BrainBackup.atomic(brainFile(), brain::save); } catch (Exception e) { DebugReport.log("could not save the Objects brain", e); }
         if (save && audio != null && audio.steps() > 0) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(audioFile())))) { audio.save(o); } catch (Exception ignored) { }
         if (brain != null) brain.shutdown(); brain = null;
         if (shared != null) shared.shutdown(); shared = null;
     }
     private String sharedNote() { SharedSight sh = shared; return sh == null ? " · tip: train a brain in Learn to recognise better" : String.format(Locale.US, " · also sees with the Learn brain (%s, %,d steps)", sh.name(), sh.steps()); }
-    private void switchRes(int ri) {
-        if (ri == resIdx) return; stopBrain(true); resIdx = ri; getPreferences(MODE_PRIVATE).edit().putInt("res", ri).apply(); markRes(); startBrain();
+    private void switchSize(int ri, int wi) {
+        if (ri == resIdx && wi == widthIdx) return; stopBrain(true); resIdx = ri; widthIdx = wi;
+        getPreferences(MODE_PRIVATE).edit().putInt("res", ri).putInt("width", wi).apply(); markRes(); startBrain();
     }
     private void setMsg(String m) { Snap s = snap; s.msg = m; overlay.postInvalidate(); }
 
     private void loop() {
-        WorldBrain b = brain; AudioHead ah = audio; final int B = 24, BA = 16; long t0 = SystemClock.elapsedRealtime(), s0 = b.steps(), lastRec = 0, lastEmb = 0; long iter = 0;
+        WorldBrain b = brain; AudioHead ah = audio; final int B = ObjectViews.batchFor(b.resIdx, b.widthIdx), BA = Math.min(16, Math.max(8, B)); long t0 = SystemClock.elapsedRealtime(), s0 = b.steps(), lastRec = 0, lastEmb = 0, lastSave = SystemClock.elapsedRealtime(); long iter = 0;
         Seg.KMeans km = new Seg.KMeans(5, 0.4f);
         String label = "", detail = ""; float score = 0; int[] regions = null; float[] heard = null;
         while (running) {
@@ -446,7 +472,7 @@ public class ObjectsActivity extends Activity {
                         if (!objs.isEmpty() && rnd.nextFloat() < 0.25f) {
                             Obj o = objs.get(rnd.nextInt(objs.size())); byte[] va, vb;
                             synchronized (objLock) { if (o.views.size() < 2) { k--; continue; } va = o.views.get(rnd.nextInt(o.views.size())); vb = o.views.get(rnd.nextInt(o.views.size())); }
-                            xa[k] = augCrop(va, MEM, S); xb[k] = augCrop(vb, MEM, S);
+                            xa[k] = augCrop(va, ObjectViews.side(va), S); xb[k] = augCrop(vb, ObjectViews.side(vb), S);
                         } else {
                             long lo = Math.max(0, avail - MAXF + 2), hi = avail - 2; long i = lo + (long) (rnd.nextDouble() * (hi - lo)), j = Math.min(hi + 1, i + 1 + rnd.nextInt(30));
                             byte[] fa, fb; synchronized (frameLock) { fa = frames[(int) (i % MAXF)]; fb = frames[(int) (j % MAXF)]; }
@@ -458,7 +484,13 @@ public class ObjectsActivity extends Activity {
                         }
                     }
                     boolean full = true; for (float[] q : xa) if (q == null) full = false;
-                    if (full) b.trainGlobal(xa, xb); else Thread.sleep(20);
+                    if (full) {
+                        try { b.trainGlobal(xa, xb); }
+                        catch (OutOfMemoryError oom) {   // big detail × big brain on a phone with little memory: stop learning, keep recognising
+                            learning = false; System.gc(); tooBig = true; runOnUiThread(() -> learnBtn.setText("Learning: off"));
+                            DebugReport.log("Objects brain " + WorldBrain.RES_NAMES[b.resIdx] + " " + WorldBrain.WIDTH_NAMES[b.widthIdx] + " ran out of memory; learning stopped");
+                        }
+                    } else Thread.sleep(20);
                     // ---- every other step: which sights go with which sounds (whole views paired with what was heard then)
                     if (++iter % 2 == 0 && ear.frames() > 100) {
                         float[][] xs = new float[BA][], ss = new float[BA][]; int got = 0; float[] loud = new float[1];
@@ -476,10 +508,14 @@ public class ObjectsActivity extends Activity {
                 } else Thread.sleep(30);
 
                 // ---- refresh the descriptions of taught views (the brain keeps changing)
+                if (now - lastSave > 120_000) {   // every 2 minutes, so a crash loses at most that much
+                    lastSave = now; final File bf = brainFile();
+                    try { BrainBackup.atomic(bf, b::save); } catch (Exception e) { DebugReport.log("periodic Objects save failed", e); }
+                }
                 if (now - lastEmb > 3000) {
                     lastEmb = now; List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                     for (Obj o : objs) { List<byte[]> vs; synchronized (objLock) { vs = new ArrayList<>(o.views); }
-                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), MEM, false); o.emb = em; }
+                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), ObjectViews.side(vs.get(k)), false); o.emb = em; }
                 }
                 // ---- recognise what is in the reticle, and (optionally) find regions
                 if (now - lastRec > 150) {
@@ -487,8 +523,9 @@ public class ObjectsActivity extends Activity {
                     if (f != null && f.length == n * n) {
                         Chosen ch = chosen;   // look through the mask when something is chosen (and followed), else the reticle
                         boolean masked = ch.mask != null && !ch.lost && ch.n == n;
-                        float[] q = masked ? embed(b, ObjectMask.cutout(ch.frame, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), MEM, null), MEM, true)
-                                : embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM, true);
+                        int vs = VS;
+                        float[] q = masked ? embed(b, ObjectMask.cutout(ch.frame, n, ch.mask, ObjectMask.box(ch.mask, 0.1f), vs, null), vs, true)
+                                : embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, vs), vs, true);
                         List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                         float best = -1, second = -1; String bn = "";
                         for (Obj o : objs) { float[][] em = o.emb; if (em == null) continue; float mx = -1;
@@ -519,7 +556,7 @@ public class ObjectsActivity extends Activity {
                             : erasing ? "Erase is on: rub out what isn't part of it" : null;
                     snap = s; overlay.postInvalidate();
                     runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s · %s engine%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, NativeConv.OK ? "native" : "Java",
-                            (learning ? " · learning from what you look at" : " · learning paused") + hearing + sharedNote())));
+                            (tooBig ? " · too big for this phone's memory: learning stopped, pick a smaller size (⚙)" : learning ? " · learning from what you look at" : " · learning paused") + hearing + sharedNote())));
                 }
             } catch (RuntimeException e) { return; }
             catch (InterruptedException e) { return; }
@@ -534,18 +571,17 @@ public class ObjectsActivity extends Activity {
     // ================================================================== persistence
     private void saveObjects() {
         synchronized (objLock) {
-            try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(new File(getFilesDir(), "objects.bin"))))) {
-                o.writeInt(0x0B1E); o.writeInt(objects.size());
-                for (Obj ob : objects) { o.writeUTF(ob.name); o.writeInt(ob.views.size()); for (byte[] v : ob.views) o.write(v); }
-            } catch (Exception ignored) { }
+            List<String> names = new ArrayList<>(); List<List<byte[]>> views = new ArrayList<>();
+            for (Obj ob : objects) { names.add(ob.name); views.add(new ArrayList<>(ob.views)); }
+            try { BrainBackup.atomic(new File(getFilesDir(), "objects.bin"), o -> ObjectViews.write(o, names, views)); }
+            catch (Exception e) { DebugReport.log("could not save taught objects", e); }
         }
     }
     private void loadObjects() {
         File f = new File(getFilesDir(), "objects.bin"); if (!f.exists()) return;
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) {
-            if (in.readInt() != 0x0B1E) return; int n = in.readInt();
-            synchronized (objLock) { for (int i = 0; i < n; i++) { Obj o = new Obj(); o.name = in.readUTF(); int v = in.readInt();
-                for (int k = 0; k < v; k++) { byte[] b = new byte[MEM * MEM]; in.readFully(b); o.views.add(b); } objects.add(o); } }
+            List<ObjectViews.Saved> got = ObjectViews.read(in); if (got == null) return;
+            synchronized (objLock) { for (ObjectViews.Saved sv : got) { Obj o = new Obj(); o.name = sv.name; o.views.addAll(sv.views); objects.add(o); } }
         } catch (Exception ignored) { }
     }
 
