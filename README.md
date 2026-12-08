@@ -1,6 +1,6 @@
 # EgoRecorder
 
-Four screens, switched with the tab bar at the bottom: Learn · Objects · Imagine · Record.
+Three screens, switched with the tab bar at the bottom: Learn · Objects · Imagine. Everything is learned on the phone from the live camera and motion sensors (no sound).
 
 **1. Learn (opens first).** The phone learns live to predict what its camera will see 0.2 s ahead, from the current view plus its own movement (gyroscope + accelerometer). Everything runs on the phone. The convolutions run in native C (`app/src/main/cpp/brainnative.c`), vectorised with NEON on arm64, 2–3× faster than the Java fallback; the rest is plain Java (`Brain.java`: a small convolutional network with movement-modulated channels (FiLM), hand-written backpropagation, Adam, multithreaded).
 - Three views: what it sees now, what it imagined 0.2 s earlier for this moment, and a surprise map (where it was wrong).
@@ -22,16 +22,6 @@ Four screens, switched with the tab bar at the bottom: Learn · Objects · Imagi
 **3. Imagine.** Uses the brain from Learn to picture views it has not seen.
 - *What if I turn?*: freeze a view, pick a turn (±45° left/right, ±30° up/down) and it imagines the result by chaining its 0.2 s predictions in ~7° steps. Then turn the phone for real: when you reach the target it scores imagined vs real against "nothing changes".
 - *Dream*: from what it sees now it imagines a 15 s walk with a wandering gaze, feeding each imagined frame back in as its next view.
-
-**4. Record.** Records datasets for training bigger models off the phone:
-
-Records **video, motion sensors and sound on one clock**, for training a world model from self-motion (predicting how the view changes when you move).
-
-- One button: Record / Stop.
-- Video 640×480 @ 30 fps, H.264, electronic and optical stabilisation off where the phone allows.
-- Every video frame keeps the camera's sensor timestamp; gyroscope, accelerometer and game-rotation-vector are logged at the fastest rate the phone allows, with timestamps on the same clock (when the camera reports a REALTIME timestamp source; the app shows ✓ when it does).
-- Each recording is saved as `Download/EgoRecorder/ego_YYYYMMDD_HHMMSS.zip` containing:
-  `video.mp4`, `video_frames.csv` (frame index → t_ns), `camera_frames.csv` (exposure, rolling-shutter skew, focus), `gyro.csv`, `accel.csv`, `rotation.csv`, `audio.wav` (48 kHz mono 16-bit), `audio_timestamps.csv` (sample index → t_ns on the boot clock), `meta.json` (device, lens intrinsics/distortion, clock info, counts).
 
 Install: open the **latest** release on your phone, download `EgoRecorder.apk`, allow "install unknown apps" for your browser when asked.
 
