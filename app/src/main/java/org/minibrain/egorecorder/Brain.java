@@ -271,6 +271,26 @@ public final class Brain {
     public float[] predict(float[] x, float[] a) { return new Pass(x, a).forward(); }
 
     private float[][] grads;
+    /** Summed gradient of the batch loss into gOut (zeroed first) with the current parameters, without learning; returns the summed loss.
+     *  Used when the processor learns alongside the GPU: each computes the gradient of its share of the batch. */
+    public float gradSum(float[][] xs, float[][] as, float[][] ys, float[] gOut) {
+        final int B = xs.length, T = Math.min(threads, B);
+        if (grads == null || grads.length < T) grads = new float[T][P.length];
+        List<Future<Float>> fs = new ArrayList<>();
+        for (int w = 0; w < T; w++) {
+            final int wi = w;
+            fs.add(pool.submit(() -> {
+                float[] g = grads[wi]; java.util.Arrays.fill(g, 0f); float l = 0;
+                for (int b = wi; b < B; b += T) { Pass p = new Pass(xs[b], as[b]); p.forward(); l += p.backward(ys[b], g); }
+                return l;
+            }));
+        }
+        float loss = 0;
+        try { for (Future<Float> f : fs) loss += f.get(); } catch (Exception e) { throw new RuntimeException(e); }
+        java.util.Arrays.fill(gOut, 0f);
+        for (int w = 0; w < T; w++) { float[] g = grads[w]; for (int k = 0; k < P.length; k++) gOut[k] += g[k]; }
+        return loss;
+    }
     /** One Adam step on a batch; returns mean MSE before the step. */
     public float train(float[][] xs, float[][] as, float[][] ys) {
         final int B = xs.length, T = Math.min(threads, B);

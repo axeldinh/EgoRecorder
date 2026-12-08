@@ -525,9 +525,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
         // the speed test's numbers for this size: on the processor the blind twin takes turns with the main brain, so it halves its speed
         android.content.SharedPreferences sp = getPreferences(MODE_PRIVATE);
         float cpuV = sp.getFloat("cpu_r" + resIdx + "_w" + widthIdx, 0), gpuV = sp.getFloat("gpu_r" + resIdx + "_w" + widthIdx, 0);
-        boolean cpuFaster = cpuV > 0 && gpuV > 0 && (blindOn ? cpuV / 2 : cpuV) > 1.1f * gpuV;
+        // (with the twin off, the GPU and the processor learn together, see trainSteps, which beats either alone)
+        boolean cpuFaster = blindOn && cpuV > 0 && gpuV > 0 && cpuV / 2 > 1.1f * gpuV;
         if (useGpu && cpuFaster)
-            engine += String.format(Locale.US, " (faster than the GPU for this size: %.0f vs %.0f views/s)", blindOn ? cpuV / 2 : cpuV, gpuV);
+            engine += String.format(Locale.US, " (faster than the GPU for this size: %.0f vs %.0f views/s)", cpuV / 2, gpuV);
         if (useGpu && !cpuFaster) {
             try {
                 String key = "kern_r" + resIdx + "_w" + widthIdx, pref = getPreferences(MODE_PRIVATE).getString(key, null);
@@ -556,7 +557,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 }
                 mo.lr = Brain.lrFor(B);
                 // the blind twin learns on the processor at the same time as the GPU trains the main brain
-                engine = "GPU, " + GpuBrain.KIND_NAMES[kind] + " kernels, " + B + " views/step (" + gpu.renderer() + "); blind twin on the CPU alongside";
+                engine = "GPU, " + GpuBrain.KIND_NAMES[kind] + " kernels, " + B + " views/step (" + gpu.renderer() + ")" + (blindOn ? "; blind twin on the CPU alongside" : "");
             } catch (Throwable e) {
                 if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
                 gpu = null; gm = gbl = null; B = Brain.batchFor(resIdx, widthIdx); mo.lr = Brain.lrFor(B);
@@ -610,7 +611,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
             }
             sb.append("\nThe app now uses the fastest GPU kernels for each size.\n");
             if (!cpuWins.isEmpty()) sb.append("The processor is faster for ").append(String.join(", ", cpuWins))
-                    .append(": these learn on the processor when the blind twin is off (with it on, the two brains share the processor, so the GPU still wins unless the processor is over twice as fast).\n");
+                    .append(".\n");
+            sb.append("With the blind twin off, the GPU and the processor learn together on every size (each takes a share of every batch). With it on, the twin uses the processor, so a size learns on the processor only where it is over twice as fast as the GPU.\n");
             if (prof[0] != null) sb.append("\nWhere the GPU time goes (").append(Brain.RES_NAMES[ri0]).append(" ").append(Brain.WIDTH_NAMES[wi0]).append("):\n").append(prof[0]);
             final String txt = sb.toString();
             runOnUiThread(() -> { out.setText(txt); out.setTextIsSelectable(true); dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(true);
@@ -635,6 +637,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
         long lastViz = 0, lastHist = 0; double eT = 0; boolean calSaved = false;
         final Guard gMo = new Guard(mo), gBl = new Guard(bl);   // if learning blows up (NaN), go back to the last good copy and slow down
         final ParallaxSeg pseg = new ParallaxSeg(6);   // outlines of things from motion parallax; a fresh one per run (detail change, New brain, resume)
+        // With the twin off, the processor would sit idle while the GPU learns: it takes a share of every batch instead (both work out
+        // gradients at the same time, added on the GPU, one Adam step). The share adapts so neither waits long for the other.
+        final boolean shared = gm != null && !blindOn;
+        int bc = Math.max(1, B / 2); double tCpuSum = 0, tWaitSum = 0; int nTimed = 0;
         java.util.concurrent.Future<Float> blindPending = null;   // the blind twin's step on the processor, if still running
         long viewsM = 0, viewsB = 0;   // views each brain has learned from since this start
         long offered;                  // frames up to here have been offered to long-term memory
@@ -643,7 +649,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
             long nowMs = SystemClock.elapsedRealtime();
             // ---- gather a batch of (view, movement, view 0.2 s later)
             // xs: the view as it was; xw: the same view turned the way the gyroscope says the phone turned (what the motion brain gets)
-            float[][] xs = new float[B][], xw = new float[B][], as = new float[B][], ys = new float[B][], zs = new float[B][];
+            final int Bt = shared ? B + bc : B;   // views this step (GPU's B + the processor's share)
+            float[][] xs = new float[Bt][], xw = new float[Bt][], as = new float[Bt][], ys = new float[Bt][], zs = new float[Bt][];
             int got = 0; long avail;
             synchronized (frameLock) { avail = fN; }
             Reservoir mem = memory;
@@ -661,7 +668,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     if (a != null) mem.offer(xb, a, yb);
                 }
                 // a share of the batch replayed from long-term memory, the rest from the last minute
-                for (int q = mem.share(B); got < q; ) {
+                for (int q = mem.share(Bt); got < q; ) {
                     float[] a = new float[Brain.A]; byte[][] m = mem.sample(a);
                     if (m == null) break;
                     float[] x = toF(m[0]), y = toF(m[1]);
@@ -670,7 +677,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 }
             }
             if (!paused && avail > K + 30) {
-                for (int tries = 0; tries < B * 4 && got < B; tries++) {
+                for (int tries = 0; tries < Bt * 4 && got < Bt; tries++) {
                     long lo = Math.max(0, avail - MAXF + 2), hi = avail - 1 - K;
                     if (hi <= lo) break;
                     long i = lo + (long) (rnd.nextDouble() * (hi - lo));
@@ -687,7 +694,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     xw[got] = EgoWarp.warp(x, mo.S, focal, a, calib.signs()); got++;
                 }
             }
-            if (got == B) {
+            if (got == Bt) {
                 float lm, lb = (float) eB;
                 boolean useBlind = blindOn, blindGot = false;
                 try {
@@ -701,10 +708,22 @@ public class LearnActivity extends Activity implements SensorEventListener {
                             blindPending = blindExec.submit(() -> bl.train(fx, fz, fy));
                         }
                     }
-                    lm = gm != null ? gm.train(xw, as, ys) : mo.train(xw, as, ys);
+                    if (shared) {
+                        final float[][] cx = Arrays.copyOfRange(xw, B, Bt), ca = Arrays.copyOfRange(as, B, Bt), cy = Arrays.copyOfRange(ys, B, Bt);
+                        final long[] tc = new long[1]; long w0 = System.nanoTime();
+                        lm = gm.trainShared(Arrays.copyOf(xw, B), Arrays.copyOf(as, B), Arrays.copyOf(ys, B),
+                                g -> { long c0 = System.nanoTime(); float l = mo.gradSum(cx, ca, cy, g); tc[0] = System.nanoTime() - c0; return new float[]{l, cx.length}; });
+                        // balance: time the step waited for the GPU after the processor was done vs the processor's own time
+                        tCpuSum += tc[0]; tWaitSum += Math.max(0, System.nanoTime() - w0 - tc[0]); nTimed++;
+                        if (nTimed == 6) {
+                            if (tWaitSum > 0.25 * tCpuSum) bc = Math.min(3 * B, bc + 1);        // the processor waits: give it more
+                            else if (tWaitSum < 0.08 * tCpuSum) bc = Math.max(1, bc - 1);       // the GPU waits for the processor: give it less
+                            tCpuSum = tWaitSum = 0; nTimed = 0;
+                        }
+                    } else lm = gm != null ? gm.train(xw, as, ys) : mo.train(xw, as, ys);
                     if (gMo.check(lm, gm)) lm = (float) eM;   // this step blew up: the brain went back to its last good copy
                     if (useBlind && gm == null) { lb = bl.train(xs, zs, ys); if (gBl.check(lb, null)) lb = (float) eB; blindGot = true; viewsB += B; }
-                    viewsM += B;
+                    viewsM += Bt;
                 }
                 catch (Exception e) { blindExec.shutdownNow(); return; }   // brain was shut down (size switch / leaving the screen)
                 double lc = 0, lt = 0;
@@ -754,8 +773,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     ParallaxSeg.Result pr = pseg.update(oldTurned, cur, mo.S, focal, Rt);   // needs no trained brain
                     sn.moving = pr.at(pr.moving, mo.S); sn.regions = pr.at(pr.labels, mo.S);
                 }
-                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + gMo.note();
-                sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = B;
+                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + (shared ? " · processor learns alongside: " + bc + " of " + (B + bc) + " views/step" : "") + gMo.note();
+                sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = shared ? B + bc : B;
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
                 sn.eCopy = eC; sn.eBlind = eB; sn.eMotion = eM; sn.eTurn = eT; sn.blindShare = viewsM > 0 ? (double) viewsB / viewsM : 1; sn.calSettled = calib.settled(); sn.msg = msg;

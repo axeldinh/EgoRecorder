@@ -14,6 +14,8 @@ interface GpuApi {
     /** like run, but the buffers in tex are bound as buffer textures (units 0..) for texelFetch, the others as storage buffers 0.. */
     void runT(int prog, int[] storage, int[] tex, int[] u, float[] f, int groupsX);
     void finish();
+    /** send queued work to the GPU now without waiting for it (so it runs while the processor does something else) */
+    default void flush() { }
     void release();
     String renderer();
 }

@@ -122,6 +122,7 @@ final class DesktopGpu implements GpuApi {
     }
 
     public void finish() { GL43C.glFinish(); }
+    @Override public void flush() { GL43C.glFlush(); }
 
     public void release() {
         try {

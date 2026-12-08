@@ -116,6 +116,7 @@ final class AndroidGpu implements GpuApi {
     }
 
     public void finish() { GLES31.glFinish(); }
+    @Override public void flush() { GLES31.glFlush(); }
 
     public void release() {
         try {
