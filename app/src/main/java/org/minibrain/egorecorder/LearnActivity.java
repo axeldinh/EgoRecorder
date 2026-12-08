@@ -322,34 +322,15 @@ public class LearnActivity extends Activity implements SensorEventListener {
         } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
     }
 
-    /** Camera frame → upright, centre-square, S×S grey image in [0,1]. */
+    /** Camera frame → upright, centre-square colour view (brightness S×S + two half-size colour planes, see Colour). */
     private void onImage(ImageReader r) {
         Image im = r.acquireNextImage();
         if (im == null) return;
         try {
             int s = S;
-            Image.Plane yp = im.getPlanes()[0];
-            ByteBuffer buf = yp.getBuffer();
-            int rs = yp.getRowStride(), ps = yp.getPixelStride(), W = im.getWidth(), H = im.getHeight();
-            int side = Math.min(W, H), x0 = (W - side) / 2, y0 = (H - side) / 2;
-            byte[] f = new byte[s * s];
-            int step = Math.max(1, side / (s * 3));   // sample a 3×3 grid inside each cell
-            for (int oy = 0; oy < s; oy++) for (int ox = 0; ox < s; ox++) {
-                float acc = 0; int n = 0;
-                for (int jy = 0; jy < 3; jy++) for (int jx = 0; jx < 3; jx++) {
-                    // upright (portrait) coordinates u,v in [0,side)
-                    int u = (int) ((ox + (jx + 0.5f) / 3f) * side / s), v = (int) ((oy + (jy + 0.5f) / 3f) * side / s);
-                    int sx, sy;
-                    switch (sensorOrientation) {
-                        case 90: sx = v; sy = side - 1 - u; break;
-                        case 270: sx = side - 1 - v; sy = u; break;
-                        case 180: sx = side - 1 - u; sy = side - 1 - v; break;
-                        default: sx = u; sy = v;
-                    }
-                    acc += (buf.get((y0 + sy) * rs + (x0 + sx) * ps) & 0xFF); n++;
-                }
-                f[oy * s + ox] = (byte) Math.round(acc / n);
-            }
+            Image.Plane[] pl = im.getPlanes();
+            byte[] f = Colour.fromYuv(pl[0].getBuffer(), pl[0].getRowStride(), pl[0].getPixelStride(), pl[1].getBuffer(), pl[1].getRowStride(), pl[1].getPixelStride(),
+                    pl[2].getBuffer(), pl[2].getRowStride(), pl[2].getPixelStride(), im.getWidth(), im.getHeight(), sensorOrientation, s);
             synchronized (frameLock) {
                 if (s != S) return;
                 int k = (int) (fN % MAXF);
@@ -401,7 +382,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     // ================================================================== brains
     private File brainFile(String kind) { return new File(getFilesDir(), "brain_" + kind + "_r" + resIdx + "_w" + widthIdx + ".bin"); }
 
-    private static float[] toF(byte[] b) { float[] f = new float[b.length]; for (int k = 0; k < b.length; k++) f[k] = (b[k] & 0xFF) / 255f; return f; }
+    private float[] toF(byte[] b) { return Colour.toF(b, S); }
 
     private void startBrains() {
         int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
@@ -642,7 +623,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                         xb = frames[(int) (i % MAXF)]; yb = frames[(int) ((i + K) % MAXF)];
                         ti = frameT[(int) (i % MAXF)]; tj = frameT[(int) ((i + K) % MAXF)];
                     }
-                    if (xb == null || yb == null || xb.length != mo.S * mo.S || tj - ti > 400_000_000L || tj <= ti) continue;
+                    if (xb == null || yb == null || xb.length != Colour.bytes(mo.S) || tj - ti > 400_000_000L || tj <= ti) continue;
                     float[] x = toF(xb), y = toF(yb);
                     float[] a = action(ti, tj);
                     if (a == null) continue;
@@ -695,7 +676,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                         if (c == null || o == null) continue;
                         long a = frameT[(int) (j % MAXF)], bb = frameT[(int) ((j - K) % MAXF)];
                         float[] act = action(bb, a);
-                        if (act != null && c.length == mo.S * mo.S) { curB = c; oldB = o; act0 = act; }
+                        if (act != null && c.length == Colour.bytes(mo.S)) { curB = c; oldB = o; act0 = act; }
                     }
                 }
                 if (curB != null) {
@@ -703,8 +684,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     float[] oldTurned = EgoWarp.warp(old, mo.S, focal, act0, calib.signs());
                     try { sn.imagined = gm != null ? gm.predict(oldTurned, act0) : mo.predict(oldTurned, act0); } catch (RuntimeException e) { return; }
                     sn.now = cur;
-                    sn.surprise = new float[cur.length];
-                    for (int k = 0; k < cur.length; k++) sn.surprise[k] = Math.abs(sn.imagined[k] - cur[k]);
+                    sn.surprise = Colour.surprise(sn.imagined, cur, mo.S);
                     if (steps > 300) sn.moving = Seg.surpriseMask(sn.surprise, mo.S, 3f);
                 }
                 sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine;
@@ -734,7 +714,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             for (int k = 0; k < s * s; k++) {
                 float x = Math.max(0, Math.min(1, v[k]));
                 if (heat) { x = Math.min(1, x * 3); c[k] = Color.rgb((int) (255 * Math.min(1, x * 2)), (int) (255 * Math.max(0, x * 2 - 1)), (int) (90 * (1 - x))); }
-                else { int g = (int) (x * 255); c[k] = Color.rgb(g, g, g); }
+                else c[k] = Colour.argb(v, s, k);
             }
             return Bitmap.createBitmap(c, s, s, Bitmap.Config.ARGB_8888);
         }
@@ -756,7 +736,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 RectF r = new RectF(x, y0, x + tw, y0 + tw);
                 p.setColor(0xFF000000); cv.drawRect(r, p);
                 float[] v = i == 0 ? s.now : i == 1 ? s.imagined : s.surprise;
-                if (v != null && s.S > 0 && v.length == s.S * s.S) cv.drawBitmap(img(v, s.S, i == 2), null, r, px);
+                if (v != null && s.S > 0 && v.length >= s.S * s.S) cv.drawBitmap(img(v, s.S, i == 2), null, r, px);
                 if (i == 0 && s.moving != null && s.moving.length == s.S * s.S) {
                     float cs = tw / s.S; p.setColor(0xFFFF4FA3);
                     for (int yy = 0; yy < s.S; yy++) for (int xx = 0; xx < s.S; xx++) {

@@ -276,23 +276,14 @@ public class ImagineActivity extends Activity implements SensorEventListener {
         } catch (Exception e) { info.setText("Camera error: " + e.getMessage()); }
     }
 
-    /** same upright centre-square grey view the brain learned from */
+    /** same upright centre-square colour view the brain learned from */
     private void onImage(ImageReader r) {
         Image im = r.acquireLatestImage(); if (im == null) return;
         try {
-            Image.Plane yp = im.getPlanes()[0]; ByteBuffer buf = yp.getBuffer();
-            int rs = yp.getRowStride(), ps = yp.getPixelStride(), W = im.getWidth(), H = im.getHeight();
-            int side = Math.min(W, H), x0 = (W - side) / 2, y0 = (H - side) / 2, s = S; float[] f = new float[s * s];
-            for (int oy = 0; oy < s; oy++) for (int ox = 0; ox < s; ox++) {
-                float acc = 0; int n = 0;
-                for (int jy = 0; jy < 3; jy++) for (int jx = 0; jx < 3; jx++) {
-                    int u = (int) ((ox + (jx + 0.5f) / 3f) * side / s), v = (int) ((oy + (jy + 0.5f) / 3f) * side / s), sx, sy;
-                    switch (sensorOrientation) { case 90: sx = v; sy = side - 1 - u; break; case 270: sx = side - 1 - v; sy = u; break; case 180: sx = side - 1 - u; sy = side - 1 - v; break; default: sx = u; sy = v; }
-                    acc += buf.get((y0 + sy) * rs + (x0 + sx) * ps) & 0xFF; n++;
-                }
-                f[oy * s + ox] = Math.round(acc / n) / 255f;     // same rounding as the stored training frames
-            }
-            live = f;
+            int s = S; Image.Plane[] pl = im.getPlanes();
+            byte[] b = Colour.fromYuv(pl[0].getBuffer(), pl[0].getRowStride(), pl[0].getPixelStride(), pl[1].getBuffer(), pl[1].getRowStride(), pl[1].getPixelStride(),
+                    pl[2].getBuffer(), pl[2].getRowStride(), pl[2].getPixelStride(), im.getWidth(), im.getHeight(), sensorOrientation, s);
+            live = Colour.toF(b, s);
         } finally { im.close(); }
     }
 
@@ -329,7 +320,7 @@ public class ImagineActivity extends Activity implements SensorEventListener {
     final class Views extends View {
         final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG), px = new Paint(); final float d = getResources().getDisplayMetrics().density;
         Views(Context c) { super(c); px.setFilterBitmap(false); }
-        Bitmap bmp(float[] v) { int s = (int) Math.round(Math.sqrt(v.length)); int[] c = new int[s * s]; for (int k = 0; k < s * s; k++) { int g = (int) (Math.max(0, Math.min(1, v[k])) * 255); c[k] = Color.rgb(g, g, g); } return Bitmap.createBitmap(c, s, s, Bitmap.Config.ARGB_8888); }
+        Bitmap bmp(float[] v) { int s = (int) Math.round(Math.sqrt(v.length / (double) Colour.K)); return Bitmap.createBitmap(Colour.argb(v, s), s, s, Bitmap.Config.ARGB_8888); }
         void panel(Canvas cv, float[] v, float x, float y, float w, String title) {
             p.setColor(0xFFB9CDC0); p.setTextSize(13 * d); cv.drawText(title, x, y - 8 * d, p);
             RectF r = new RectF(x, y, x + w, y + w); p.setColor(0xFF000000); cv.drawRect(r, p);

@@ -39,8 +39,8 @@ public final class EgoWarp {
      * Pixels the old view never saw take the nearest edge value. out may be null.
      */
     public static float[] warp(float[] x, int S, float f, float[] R, float[] out) {
-        if (out == null) out = new float[S * S];
-        float fp = f * S, c = S * 0.5f;
+        if (out == null) out = new float[x.length];
+        float fp = f * S, c = S * 0.5f; int n = S * S, K = x.length / n;   // every colour plane moves the same way
         for (int v = 0; v < S; v++) {
             float Y = (v + 0.5f - c) / fp;
             for (int u = 0; u < S; u++) {
@@ -49,18 +49,18 @@ public final class EgoWarp {
                 float su, sv;
                 if (Z0 < 1e-3f) { su = c; sv = c; }   // behind the old camera: nothing sensible to show
                 else { su = fp * X0 / Z0 + c - 0.5f; sv = fp * Y0 / Z0 + c - 0.5f; }
-                out[v * S + u] = bilinear(x, S, su, sv);
+                for (int k = 0; k < K; k++) out[k * n + v * S + u] = bilinear(x, k * n, S, su, sv);
             }
         }
         return out;
     }
 
-    static float bilinear(float[] x, int S, float su, float sv) {
+    static float bilinear(float[] x, int o, int S, float su, float sv) {
         if (su < 0) su = 0; else if (su > S - 1) su = S - 1;
         if (sv < 0) sv = 0; else if (sv > S - 1) sv = S - 1;
         int u0 = (int) su, v0 = (int) sv, u1 = Math.min(S - 1, u0 + 1), v1 = Math.min(S - 1, v0 + 1);
         float fu = su - u0, fv = sv - v0;
-        float top = x[v0 * S + u0] * (1 - fu) + x[v0 * S + u1] * fu, bot = x[v1 * S + u0] * (1 - fu) + x[v1 * S + u1] * fu;
+        float top = x[o + v0 * S + u0] * (1 - fu) + x[o + v0 * S + u1] * fu, bot = x[o + v1 * S + u0] * (1 - fu) + x[o + v1 * S + u1] * fu;
         return top * (1 - fv) + bot * fv;
     }
 
@@ -85,7 +85,7 @@ public final class EgoWarp {
         /** Feed one moment (old view, action, later view). Returns true if the chosen pattern changed. */
         public boolean add(float[] x, float[] a, float[] y, int S, float f) {
             if (angle(a) < 0.03f) return false;   // under ~2°: too little turning to tell
-            float[] w = new float[S * S];
+            float[] w = new float[x.length];
             for (int s = 0; s < 8; s++) { warp(x, S, f, rotation(a, s), w); err[s] += mse(w, y, S); }
             copyErr += mse(x, y, S);
             n++;
@@ -93,7 +93,7 @@ public final class EgoWarp {
             if (n >= 20 && best != signs && err[best] < 0.9 * err[signs]) { signs = best; return true; }
             return false;
         }
-        /** error over the central part (edges are guesswork for every pattern) */
+        /** error over the central part of the brightness plane (edges are guesswork for every pattern) */
         static double mse(float[] p, float[] y, int S) {
             int m = S / 8; double e = 0; int c = 0;
             for (int v = m; v < S - m; v++) for (int u = m; u < S - m; u++) { double d = p[v * S + u] - y[v * S + u]; e += d * d; c++; }

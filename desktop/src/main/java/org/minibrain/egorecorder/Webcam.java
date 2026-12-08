@@ -133,5 +133,15 @@ final class Webcam {
         return f;
     }
 
+    /** Centre square as a colour view (brightness n×n + half-size colour planes, see Colour). */
+    static byte[] colourSquare(BufferedImage im, int n) {
+        if (im == null) return null;
+        int W = im.getWidth(), H = im.getHeight();
+        byte[] px = ((DataBufferByte) im.getRaster().getDataBuffer()).getData();   // BGR
+        int[] rgb = new int[W * H];
+        for (int k = 0; k < rgb.length; k++) rgb[k] = ((px[3 * k + 2] & 0xFF) << 16) | ((px[3 * k + 1] & 0xFF) << 8) | (px[3 * k] & 0xFF);
+        return Colour.fromRgb(rgb, W, H, n);
+    }
+
     void close() { stop(); try { if (capture != null) capture.close(); } catch (Throwable ignored) { } }
 }
