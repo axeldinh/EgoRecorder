@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
     paths: ['desktop/**', 'app/src/main/java/**', 'app/src/main/cpp/**', '.github/workflows/desktop.yml']
+  pull_request:          # check proposed changes too (graphics engines vs processor); nothing is published
+    paths: ['desktop/**', 'app/src/main/java/**', 'app/src/main/cpp/**', '.github/workflows/desktop.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -54,9 +56,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd
         run: cl /nologo /O2 /fp:fast /LD /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32" app\src\main\cpp\brainnative.c /Fe:desktop\build\app\brainnative.dll
-      - name: Native convolutions (macOS)
+      - name: Native convolutions and Metal engine (macOS)
         if: runner.os == 'macOS'
-        run: clang -O3 -ffast-math -fno-finite-math-only -dynamiclib -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" -o desktop/build/app/libbrainnative.dylib app/src/main/cpp/brainnative.c
+        run: |
+          clang -O3 -ffast-math -fno-finite-math-only -dynamiclib -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" -o desktop/build/app/libbrainnative.dylib app/src/main/cpp/brainnative.c
+          clang -O2 -fobjc-arc -dynamiclib -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" \
+            -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph \
+            -o desktop/build/app/libbrainmetal.dylib desktop/src/main/native/brainmetal.m
+      - name: Metal engine matches the processor engine (skipped if this runner has no Metal)
+        if: runner.os == 'macOS'
+        run: java -Djava.library.path=desktop/build/app -cp desktop/build/app/minibrain.jar org.minibrain.egorecorder.MetalCheck
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -78,7 +87,7 @@ jobs:
 
   publish:
     needs: package
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

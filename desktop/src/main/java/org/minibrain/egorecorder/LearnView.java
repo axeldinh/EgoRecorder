@@ -59,7 +59,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         this.cam = cam;
         setLayout(new BorderLayout()); setBackground(Ui.BG);
         resIdx = Math.min(Brain.RES.length - 1, Ui.PREFS.getInt("res", 1)); widthIdx = Math.min(Brain.WIDTHS.length - 1, Ui.PREFS.getInt("width", 1));
-        useGpu = Ui.PREFS.getBoolean("gpu", DesktopGpu.available());
+        useGpu = Ui.PREFS.getBoolean("gpu", true);
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 8)); bar.setBackground(Ui.PANEL);
         bar.add(Ui.label("Detail", Ui.MUTED, 12)); bar.add(detail); bar.add(Ui.label("Brain size", Ui.MUTED, 12)); bar.add(size);
         bar.add(gpuBtn); bar.add(pauseBtn); bar.add(imagineBtn); bar.add(freshBtn);
@@ -68,7 +68,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         size.addActionListener(e -> switchConfig(resIdx, size.getSelectedIndex()));
         markGpu();
         gpuBtn.addActionListener(e -> {
-            if (!DesktopGpu.available()) { JOptionPane.showMessageDialog(this, "No usable graphics card engine: " + DesktopGpu.why() + "\nThe processor engine is used instead."); return; }
+            if (!DesktopGpu.available() && !MetalBrain.OK) { JOptionPane.showMessageDialog(this, "No usable graphics card engine: " + DesktopGpu.why() + " / Metal: " + MetalBrain.WHY + "\nThe processor engine is used instead."); return; }
             useGpu = !useGpu; Ui.PREFS.putBoolean("gpu", useGpu); markGpu(); restart(true);
         });
         pauseBtn.addActionListener(e -> { paused = !paused; pauseBtn.setText(paused ? "Resume" : "Pause"); Ui.style(pauseBtn, paused); });
@@ -79,7 +79,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         });
         add(bar, BorderLayout.NORTH); add(dash, BorderLayout.CENTER);
     }
-    private void markGpu() { gpuBtn.setText(useGpu && DesktopGpu.available() ? "GPU: on" : "GPU: off"); Ui.style(gpuBtn, useGpu && DesktopGpu.available()); }
+    private void markGpu() { boolean has = DesktopGpu.available() || MetalBrain.OK; gpuBtn.setText(useGpu && has ? "GPU: on" : "GPU: off"); Ui.style(gpuBtn, useGpu && has); }
 
     // ------------------------------------------------------------------ lifecycle
     void resume() { if (active) return; active = true; cam.addListener(this); startBrain(); }
@@ -132,18 +132,29 @@ final class LearnView extends JPanel implements Webcam.Listener {
     // ------------------------------------------------------------------ learning
     private void trainLoop() {
         Brain br = brain; final int B = Brain.batchFor(resIdx, widthIdx);
-        GpuApi gpu = null; GpuBrain gb = null; String engine = NativeConv.OK ? "processor, native C" : "processor, Java";
-        if (useGpu && DesktopGpu.available()) {
+        GpuApi gpu = null; Trainer gb = null; MetalBrain metal = null; String engine = NativeConv.OK ? "processor, native C" : "processor, Java";
+        if (useGpu && MetalBrain.OK) {   // a Mac: Apple's Metal (MPSGraph) on the graphics chip
+            try {
+                metal = new MetalBrain(br, B); String err = selfTest(br, metal, B);
+                if (err != null) throw new IllegalStateException(err);
+                gb = metal; engine = "graphics chip, Metal (" + MetalBrain.WHY + ")";
+            } catch (Throwable e) {
+                if (metal != null) metal.close(); metal = null; gb = null;
+                engine += " (Metal off: " + e.getMessage() + ")";
+            }
+        }
+        if (gb == null && useGpu && DesktopGpu.available()) {
             try {
                 String err = null;
+                GpuBrain gl = null;
                 for (int k : new int[]{GpuBrain.TILED, GpuBrain.TEXTURE, GpuBrain.SIMPLE}) {   // first set that matches the CPU maths
-                    try { gpu = new DesktopGpu(); gb = new GpuBrain(br, gpu, B, k); err = selfTest(br, gb, B); } catch (Throwable t) { err = String.valueOf(t.getMessage()); }
+                    try { gpu = new DesktopGpu(); gl = new GpuBrain(br, gpu, B, k); gb = gl; err = selfTest(br, gl, B); } catch (Throwable t) { err = String.valueOf(t.getMessage()); }
                     if (err == null) break;
                     if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
                     gpu = null; gb = null;
                 }
                 if (err != null) throw new IllegalStateException(err);
-                engine = "graphics card, " + GpuBrain.KIND_NAMES[gb.kind] + " kernels (" + gpu.renderer() + ")";
+                engine = "graphics card, " + GpuBrain.KIND_NAMES[gl.kind] + " kernels (" + gpu.renderer() + ")";
             } catch (Throwable e) {
                 if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
                 gpu = null; gb = null; engine += " (GPU off: " + e.getMessage() + ")";
@@ -153,10 +164,11 @@ final class LearnView extends JPanel implements Webcam.Listener {
         finally {
             if (gb != null) try { gb.syncAll(); } catch (Throwable ignored) { }
             if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
+            if (metal != null) metal.close();
         }
     }
 
-    static String selfTest(Brain b, GpuBrain g, int B) {
+    static String selfTest(Brain b, Trainer g, int B) {
         Random r = new Random(5); int n = b.S * b.S;
         float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
         for (int i = 0; i < B; i++) for (int k = 0; k < n; k++) { xs[i][k] = r.nextFloat(); ys[i][k] = r.nextFloat(); }
@@ -178,7 +190,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         return bd < 60_000_000L ? best : -1;
     }
 
-    private void body(Brain br, GpuBrain gb, int B, String engine) {
+    private void body(Brain br, Trainer gb, int B, String engine) {
         Snap prev = snap; double eC = prev.eCopy, eB = prev.eBrain; long steps = br.steps(), s0 = steps, t0 = System.currentTimeMillis(), lastViz = 0, lastHist = 0;
         float[] hC = prev.hCopy, hB = prev.hBrain; String msg = prev.msg; float[] zero = new float[Brain.A];
         float[][] dream = null; long dreamStart = 0;

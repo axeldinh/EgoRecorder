@@ -7,7 +7,7 @@ package org.minibrain.egorecorder;
  * fetched only when needed (saving, filter display). The live "imagined" view is also computed on the GPU.
  * Mirrors Brain.Pass exactly.
  */
-final class GpuBrain {
+final class GpuBrain implements Trainer {
     static final int LOSS_EVERY = 8;
     final Brain br; final GpuApi gl; final int B;
     final int pConvF, pConvBD, pPart, pReduce, pRelu, pReluB, pAdd, pZero, pUp, pUpB, pFilm, pFilmDe, pFilmP, pLossG, pLossS, pAdam;
@@ -122,7 +122,7 @@ final class GpuBrain {
     }
 
     /** One learning step on the GPU (same maths as Brain.train). Returns the most recent measured loss (refreshed every few steps). */
-    float train(float[][] xs, float[][] as, float[][] ys) {
+    public float train(float[][] xs, float[][] as, float[][] ys) {
         final int S = br.S, L = br.L, C2 = br.C2, n = S * S;
         float[] x = new float[B * n], y = new float[B * n], a = new float[B * Brain.A];
         for (int b = 0; b < B; b++) { System.arraycopy(xs[b], 0, x, b * n, n); System.arraycopy(ys[b], 0, y, b * n, n); System.arraycopy(as[b], 0, a, b * Brain.A, Brain.A); }
@@ -165,7 +165,7 @@ final class GpuBrain {
     }
 
     /** the brain's prediction for one view + movement, computed on the GPU with the current parameters */
-    float[] predict(float[] x, float[] a) {
+    public float[] predict(float[] x, float[] a) {
         int n = br.S * br.S;
         gl.write(bX, x, n); gl.write(bA, a, Brain.A);
         forward(1);
@@ -173,10 +173,10 @@ final class GpuBrain {
     }
 
     /** first-layer filters (the first C1·9 parameters), read from the GPU */
-    float[] firstFilters() { float[] f = new float[br.C1 * 9]; gl.read(bP, f, f.length); return f; }
+    public float[] firstFilters() { float[] f = new float[br.C1 * 9]; gl.read(bP, f, f.length); return f; }
 
     /** gradient of the summed batch loss (for verification), without changing the brain */
-    float[] gradients(float[][] xs, float[][] as, float[][] ys) {
+    public float[] gradients(float[][] xs, float[][] as, float[][] ys) {
         syncAll();
         float[] P0 = br.P.clone(), m0 = br.m.clone(), v0 = br.v.clone(); int t0 = br.t; float lr0 = br.lr;
         br.lr = 0; train(xs, as, ys);
@@ -187,6 +187,6 @@ final class GpuBrain {
     }
 
     /** bring parameters (and Adam moments) back to the CPU brain — before saving */
-    void syncAll() { int n = br.P.length; gl.read(bP, br.P, n); gl.read(bM, br.m, n); gl.read(bV, br.v, n); }
-    void syncParams() { gl.read(bP, br.P, br.P.length); }
+    public void syncAll() { int n = br.P.length; gl.read(bP, br.P, n); gl.read(bM, br.m, n); gl.read(bV, br.v, n); }
+    public void syncParams() { gl.read(bP, br.P, br.P.length); }
 }
