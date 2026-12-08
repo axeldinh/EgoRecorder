@@ -79,6 +79,11 @@ public class ObjectsActivity extends Activity {
 
     private final Object frameLock = new Object();
     private byte[][] frames = new byte[MAXF][]; private long fN = 0;
+    private final long[] frameT = new long[MAXF];   // when each view arrived (elapsed-realtime ns), to pair it with what was heard
+
+    // ---- hearing: the microphone feeds the ear; the audio head learns which sights go with which sounds
+    private final Hearing ear = new Hearing();
+    private AudioHead audio; private Thread mic; private volatile boolean micOn = false;
     private volatile int R = 64;          // stored frame side (= 2·S)
 
     private volatile int resIdx = 0;
@@ -91,7 +96,7 @@ public class ObjectsActivity extends Activity {
     private final List<Obj> objects = new ArrayList<>();
     private final List<byte[]> pending = new ArrayList<>();
 
-    static final class Snap { String label = "", detail = ""; float score; int[] regions; int K = 5; long steps; double sps; String msg = "Point at something and hold the button to teach it."; }
+    static final class Snap { String label = "", detail = ""; float score; int[] regions; float[] heard; int K = 5; long steps; double sps; String msg = "Point at something and hold the button to teach it."; }
     private volatile Snap snap = new Snap();
     private final Random rnd = new Random();
 
@@ -194,10 +199,42 @@ public class ObjectsActivity extends Activity {
         super.onResume();
         camThread = new HandlerThread("cam"); camThread.start(); camHandler = new Handler(camThread.getLooper());
         startBrain();
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
-        else whenReady();
+        boolean cam = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED, mi = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        if (!cam || !mi) requestPermissions(cam ? new String[]{Manifest.permission.RECORD_AUDIO} : new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
+        if (cam) whenReady();
+        startMic();
     }
-    @Override public void onRequestPermissionsResult(int rc, String[] p, int[] r) { if (r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) whenReady(); }
+    @Override public void onRequestPermissionsResult(int rc, String[] p, int[] r) {
+        for (int i = 0; i < p.length && i < r.length; i++) if (r[i] == PackageManager.PERMISSION_GRANTED) {
+            if (p[i].equals(Manifest.permission.CAMERA)) whenReady(); else if (p[i].equals(Manifest.permission.RECORD_AUDIO)) startMic(); }
+    }
+
+    /** Listens at 16 kHz and feeds the ear in 32 ms steps. Nothing is stored beyond the ear's last ~25 s of frequency bands. */
+    private void startMic() {
+        if (micOn || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
+        micOn = true;
+        mic = new Thread(() -> {
+            android.media.AudioRecord rec = null;
+            try {
+                int min = android.media.AudioRecord.getMinBufferSize(Hearing.RATE, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT);
+                // VOICE_RECOGNITION: the microphone with the least processing (no automatic gain) on most phones
+                rec = new android.media.AudioRecord(android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION, Hearing.RATE, android.media.AudioFormat.CHANNEL_IN_MONO,
+                        android.media.AudioFormat.ENCODING_PCM_16BIT, Math.max(min, Hearing.HOP * 8));
+                if (rec.getState() != android.media.AudioRecord.STATE_INITIALIZED) return;
+                rec.startRecording();
+                short[] buf = new short[Hearing.HOP];
+                while (micOn) {
+                    int got = 0;
+                    while (got < buf.length && micOn) { int k = rec.read(buf, got, buf.length - got); if (k <= 0) break; got += k; }
+                    if (got == buf.length) ear.add(buf, 0, SystemClock.elapsedRealtimeNanos());
+                    else if (micOn) Thread.sleep(20);
+                }
+            } catch (Exception ignored) {
+            } finally { if (rec != null) try { rec.stop(); } catch (Exception ignored) { } if (rec != null) rec.release(); }
+        }, "mic");
+        mic.start();
+    }
+    private void stopMic() { micOn = false; if (mic != null) try { mic.join(1000); } catch (InterruptedException ignored) { } mic = null; }
     private void whenReady() {
         if (preview.isAvailable()) openCamera();
         else preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
@@ -207,6 +244,7 @@ public class ObjectsActivity extends Activity {
             public void onSurfaceTextureUpdated(SurfaceTexture s) { } });
     }
     @Override protected void onPause() {
+        stopMic();
         stopBrain(true);
         try { if (session != null) session.close(); } catch (Exception ignored) { }
         if (camera != null) camera.close(); if (reader != null) reader.close();
@@ -271,7 +309,7 @@ public class ObjectsActivity extends Activity {
         Image im = r.acquireNextImage(); if (im == null) return;
         try {
             int n = R; byte[] f = square(im, n);
-            synchronized (frameLock) { if (n != R) return; frames[(int) (fN % MAXF)] = f; fN++; }
+            synchronized (frameLock) { if (n != R) return; frames[(int) (fN % MAXF)] = f; frameT[(int) (fN % MAXF)] = SystemClock.elapsedRealtimeNanos(); fN++; }
             long now = SystemClock.elapsedRealtime();
             if (teaching && now - lastTeach > 100) {
                 lastTeach = now;
@@ -313,6 +351,7 @@ public class ObjectsActivity extends Activity {
 
     // ================================================================== brain
     private File brainFile() { return new File(getFilesDir(), "objbrain_r" + resIdx + ".bin"); }
+    private File audioFile() { return new File(getFilesDir(), "objaudio_r" + resIdx + ".bin"); }
     private void startBrain() {
         int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
         R = 2 * WorldBrain.RES[resIdx];
@@ -320,12 +359,16 @@ public class ObjectsActivity extends Activity {
         brain = new WorldBrain(resIdx, 1, 5, threads);
         File f = brainFile();
         if (f.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) { brain.load(in); } catch (Exception ignored) { }
+        audio = new AudioHead(brain.D, WorldBrain.G * WorldBrain.G, 11);
+        File fa = audioFile();
+        if (fa.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(fa)))) { if (!audio.load(in)) audio = new AudioHead(brain.D, WorldBrain.G * WorldBrain.G, 11); } catch (Exception ignored) { }
         synchronized (objLock) { for (Obj o : objects) o.emb = null; }
         running = true; worker = new Thread(this::loop, "objects"); worker.setPriority(Thread.NORM_PRIORITY - 1); worker.start();
     }
     private void stopBrain(boolean save) {
         running = false; if (worker != null) try { worker.join(15000); } catch (InterruptedException ignored) { }
         if (save && brain != null) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }
+        if (save && audio != null && audio.steps() > 0) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(audioFile())))) { audio.save(o); } catch (Exception ignored) { }
         if (brain != null) brain.shutdown(); brain = null;
     }
     private void switchRes(int ri) {
@@ -334,9 +377,9 @@ public class ObjectsActivity extends Activity {
     private void setMsg(String m) { Snap s = snap; s.msg = m; overlay.postInvalidate(); }
 
     private void loop() {
-        WorldBrain b = brain; final int B = 24; long t0 = SystemClock.elapsedRealtime(), s0 = b.steps(), lastRec = 0, lastEmb = 0;
+        WorldBrain b = brain; AudioHead ah = audio; final int B = 24, BA = 16; long t0 = SystemClock.elapsedRealtime(), s0 = b.steps(), lastRec = 0, lastEmb = 0; long iter = 0;
         Seg.KMeans km = new Seg.KMeans(5, 0.4f);
-        String label = "", detail = ""; float score = 0; int[] regions = null;
+        String label = "", detail = ""; float score = 0; int[] regions = null; float[] heard = null;
         while (running) {
             long now = SystemClock.elapsedRealtime(); long avail; int n = R;
             synchronized (frameLock) { avail = fN; }
@@ -362,6 +405,20 @@ public class ObjectsActivity extends Activity {
                     }
                     boolean full = true; for (float[] q : xa) if (q == null) full = false;
                     if (full) b.trainGlobal(xa, xb); else Thread.sleep(20);
+                    // ---- every other step: which sights go with which sounds (whole views paired with what was heard then)
+                    if (++iter % 2 == 0 && ear.frames() > 100) {
+                        float[][] xs = new float[BA][], ss = new float[BA][]; int got = 0; float[] loud = new float[1];
+                        for (int tries = 0; tries < BA * 6 && got < BA; tries++) {
+                            long lo = Math.max(0, avail - MAXF + 2), hi = avail - 6; if (hi <= lo) break;
+                            long i = lo + (long) (rnd.nextDouble() * (hi - lo)); byte[] fa; long ti;
+                            synchronized (frameLock) { fa = frames[(int) (i % MAXF)]; ti = frameT[(int) (i % MAXF)]; }
+                            if (fa == null || fa.length != n * n) continue;
+                            float[] snd = ear.around(ti, loud); if (snd == null) continue;
+                            if (loud[0] < 0.5f && rnd.nextFloat() > 0.35f) continue;   // mostly moments when something was heard
+                            xs[got] = jitter(cropBytes(fa, n, 0, 0, n, S)); ss[got] = snd; got++;
+                        }
+                        if (got == BA) b.trainAudio(xs, ss, ah);
+                    }
                 } else Thread.sleep(30);
 
                 // ---- refresh the descriptions of taught views (the brain keeps changing)
@@ -390,13 +447,19 @@ public class ObjectsActivity extends Activity {
                             float[][] cells = new float[nn][C]; for (int k = 0; k < nn; k++) { for (int c = 0; c < C; c++) cells[k][c] = z[c * nn + k]; norm(cells[k]); }
                             regions = km.run(cells, WorldBrain.G, 6);
                         } else regions = null;
+                        // ---- where the sound comes from (once it has learned a little, and only when something is heard)
+                        heard = null; float[] loud = new float[1]; long tf; synchronized (frameLock) { tf = avail > 0 ? frameT[(int) ((avail - 1) % MAXF)] : 0; }
+                        float[] snd = ah.steps() > 300 ? ear.around(tf - 130_000_000L, loud) : null;
+                        if (snd != null && loud[0] > 1.5f) heard = ah.where(b.describe(toF(cropBytes(f, n, 0, 0, n, b.S), 1, 0)), snd);
                     }
-                    Snap s = new Snap(); s.label = label; s.detail = detail; s.score = score; s.regions = regions; s.steps = b.steps();
+                    Snap s = new Snap(); s.label = label; s.detail = detail; s.score = score; s.regions = regions; s.heard = heard; s.steps = b.steps();
+                    final String hearing = !micOn ? " · not listening (microphone off)" : ah.steps() == 0 ? " · listening" :
+                            String.format(Locale.US, " · hearing: matches sights to sounds %.1f× better than chance", ah.lastAcc * BA);
                     double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
                     s.msg = teaching ? "Teaching: " + pending.size() + " views — move slowly around it" : null;
                     snap = s; overlay.postInvalidate();
                     runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s · %s engine%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, NativeConv.OK ? "native" : "Java",
-                            learning ? " · learning from what you look at" : " · learning paused")));
+                            (learning ? " · learning from what you look at" : " · learning paused") + hearing)));
                 }
             } catch (RuntimeException e) { return; }
             catch (InterruptedException e) { return; }
@@ -436,6 +499,11 @@ public class ObjectsActivity extends Activity {
             if (s.regions != null) { float cs = W / WorldBrain.G;
                 for (int k = 0; k < s.regions.length; k++) { p.setStyle(Paint.Style.FILL); p.setColor(COL[s.regions[k] % COL.length]);
                     cv.drawRect((k % WorldBrain.G) * cs, top + (k / WorldBrain.G) * cs, (k % WorldBrain.G + 1) * cs, top + (k / WorldBrain.G + 1) * cs, p); } }
+            if (s.heard != null) { float cs = W / WorldBrain.G, mx = 0; for (float w : s.heard) mx = Math.max(mx, w);
+                for (int k = 0; k < s.heard.length; k++) { float a = s.heard[k] / Math.max(1e-6f, mx); if (a < 0.35f) continue;
+                    p.setStyle(Paint.Style.FILL); p.setColor(((int) (150 * a) << 24) | 0xFF9A1F);
+                    cv.drawRect((k % WorldBrain.G) * cs, top + (k / WorldBrain.G) * cs, (k % WorldBrain.G + 1) * cs, top + (k / WorldBrain.G + 1) * cs, p); }
+                p.setColor(0xFFFFC08A); p.setTextSize(12 * d); cv.drawText("Orange: where the sound seems to come from", 10 * d, top - 8 * d, p); }
             RectF r = new RectF(W / 4, top + W / 4, W * 3 / 4, top + W * 3 / 4);
             boolean known = s.label.length() > 0 && !s.label.equals("?");
             p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(4 * d); p.setColor(teaching ? 0xFFE0245E : known ? 0xFF3BE37F : 0xCCFFFFFF);

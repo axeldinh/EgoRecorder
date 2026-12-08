@@ -236,6 +236,25 @@ public final class WorldBrain {
         return dp;
     }
 
+    /**
+     * One step of learning which sights go with which sounds: views x (whole frames) and what was heard then.
+     * The head's gradient trains the head; its pull on the patch descriptions trains this encoder. Returns the loss.
+     */
+    public float trainAudio(float[][] x, float[][] snd, AudioHead h) {
+        final int B = x.length, T = Math.min(threads, B), n = G * G;
+        if (grads == null || grads.length < T || grads[0].length != P.length) grads = new float[T][P.length];
+        if (Gbuf == null) Gbuf = new float[P.length];
+        final Enc[] en = new Enc[B]; final float[][] z = new float[B][];
+        runParallel(T, wi -> { for (int b = wi; b < B; b += T) { en[b] = new Enc(x[b]); z[b] = en[b].forward(); } });
+        final float[][] dz = new float[B][D * n]; float[] gh = new float[h.paramCount()];
+        float loss = h.lossAndGrad(z, snd, dz, gh);
+        runParallel(T, wi -> { float[] g = grads[wi]; Arrays.fill(g, 0f); for (int b = wi; b < B; b += T) en[b].backward(dz[b], g); });
+        Arrays.fill(Gbuf, 0f);
+        for (int w = 0; w < T; w++) { float[] g = grads[w]; for (int k = 0; k < P.length; k++) Gbuf[k] += g[k]; }
+        adam(); h.adam(gh);
+        return loss;
+    }
+
     /** One Adam step of the temporal-contiguity objective. */
     public float trainGlobal(float[][] xa, float[][] xb) {
         if (Gbuf == null) Gbuf = new float[P.length];
