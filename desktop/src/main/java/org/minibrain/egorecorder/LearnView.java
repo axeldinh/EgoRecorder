@@ -111,7 +111,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         training = false;
         if (trainer != null) try { trainer.join(20000); } catch (InterruptedException ignored) { }
         if (brain != null && save) {
-            try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }
+            if (brain.finite()) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }   // never overwrite a good brain with a blown-up one
             Snap s = snap;
             try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(historyFile())))) {
                 o.writeInt(s.hCopy.length); for (float v : s.hCopy) o.writeFloat(v); for (float v : s.hBrain) o.writeFloat(v);
@@ -218,6 +218,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         Snap prev = snap; double eC = prev.eCopy, eB = prev.eBrain; long steps = br.steps(), s0 = steps, t0 = System.currentTimeMillis(), lastViz = 0, lastHist = 0;
         float[] hC = prev.hCopy, hB = prev.hBrain; String msg = prev.msg; float[] zero = new float[Brain.A];
         float[][] dream = null; long dreamStart = 0;
+        final Guard guard = new Guard(br);   // if learning blows up (NaN), go back to the last good copy and slow down
         long offered; synchronized (frameLock) { offered = fN - 1; }   // frames up to here have been offered to long-term memory
         while (training) {
             long now = System.currentTimeMillis(); long avail; synchronized (frameLock) { avail = fN; }
@@ -259,7 +260,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
                 }
                 if (got == B) {
                     float lb;
-                    try { lb = gb != null ? gb.train(xs, as, ys) : br.train(xs, as, ys); } catch (RuntimeException e) { return; }
+                    try { lb = gb != null ? gb.train(xs, as, ys) : br.train(xs, as, ys); if (guard.check(lb, gb)) lb = (float) eB; } catch (RuntimeException e) { return; }
                     double lc = 0; for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k]; lc += e * e; } lc /= B * xs[0].length;
                     double al = eC == 0 ? 1 : steps - s0 < 30 ? 0.3 : 0.02;
                     eC += al * (lc - eC); eB += al * (lb - eB); steps++; trained = true; msg = null;
@@ -284,7 +285,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
                     sn.now = c; sn.surprise = Colour.surprise(sn.imagined, c, br.S);
                 }
                 try { sn.filters = gb != null ? gb.firstFilters() : br.firstFilters(); } catch (RuntimeException e) { return; }
-                sn.S = br.S; sn.C1 = br.C1; sn.res = resIdx; sn.width = widthIdx; sn.batch = B; sn.engine = engine; sn.steps = steps;
+                sn.S = br.S; sn.C1 = br.C1; sn.res = resIdx; sn.width = widthIdx; sn.batch = B; sn.engine = engine + guard.note(); sn.steps = steps;
                 double secs = (now - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBrain = hB; sn.eCopy = eC; sn.eBrain = eB; sn.msg = msg; sn.dream = dream; sn.dreamStart = dreamStart;
                 snap = sn; dash.repaint();

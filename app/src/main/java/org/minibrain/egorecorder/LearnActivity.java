@@ -132,11 +132,45 @@ public class LearnActivity extends Activity implements SensorEventListener {
         top.addView(pauseBtn, lp);
         root.addView(top, new LinearLayout.LayoutParams(-1, -2));
 
+        // one big view: the live camera cropped to what the brain sees, with the picture and overlays chosen below it
+        android.content.SharedPreferences pr = getPreferences(MODE_PRIVATE);
         FrameLayout pv = new FrameLayout(this);
         preview = new TextureView(this);
         pv.addView(preview, new FrameLayout.LayoutParams(-1, -1));
-        int w = getResources().getDisplayMetrics().widthPixels;
-        root.addView(pv, new LinearLayout.LayoutParams(-1, (int) (w * 0.42f)));
+        lens = new LearnLens(this, () -> snap);
+        lens.base = Math.max(0, Math.min(3, pr.getInt("lens_base", LearnLens.CAMERA)));
+        lens.things = pr.getBoolean("lens_things", true); lens.moving = pr.getBoolean("lens_moving", true); lens.heat = pr.getBoolean("lens_heat", false);
+        pv.addView(lens, new FrameLayout.LayoutParams(-1, -1));
+        int w = getResources().getDisplayMetrics().widthPixels, hp = getResources().getDisplayMetrics().heightPixels;
+        int side = Math.min(w - 24, (int) (hp * 0.40f));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(side, side); plp.gravity = Gravity.CENTER_HORIZONTAL;
+        root.addView(pv, plp);
+        // picture: one of four; overlays: any of three
+        LinearLayout baseRow = new LinearLayout(this), overRow = new LinearLayout(this);
+        baseRow.setPadding(16, 10, 16, 0); overRow.setPadding(16, 6, 16, 6);
+        Button[] baseBtns = new Button[4];
+        for (int i = 0; i < 4; i++) {
+            final int k = i;
+            Button bt = chip(LearnLens.BASE_NAMES[i], lens.base == i); baseBtns[i] = bt;
+            bt.setOnClickListener(v -> {
+                lens.base = k; for (int j = 0; j < 4; j++) Nav.style(baseBtns[j], j == k);
+                getPreferences(MODE_PRIVATE).edit().putInt("lens_base", k).apply(); lens.invalidate();
+            });
+            baseRow.addView(bt, chipLp());
+        }
+        String[] overNames = {"Outlines", "Moving", "Surprise heat"}, overKeys = {"lens_things", "lens_moving", "lens_heat"};
+        boolean[] on = {lens.things, lens.moving, lens.heat};
+        for (int i = 0; i < 3; i++) {
+            final int k = i;
+            Button bt = chip((i == 0 ? "▢ " : i == 1 ? "● " : "◐ ") + overNames[i], on[i]);
+            bt.setOnClickListener(v -> {
+                boolean nv = k == 0 ? (lens.things = !lens.things) : k == 1 ? (lens.moving = !lens.moving) : (lens.heat = !lens.heat);
+                Nav.style((Button) v, nv); getPreferences(MODE_PRIVATE).edit().putBoolean(overKeys[k], nv).apply(); lens.invalidate();
+            });
+            overRow.addView(bt, chipLp());
+        }
+        root.addView(baseRow, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(overRow, new LinearLayout.LayoutParams(-1, -2));
 
         dash = new LearnDash(this, () -> snap);
         root.addView(dash, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -153,6 +187,18 @@ public class LearnActivity extends Activity implements SensorEventListener {
     }
 
     private Button sizeBtn;
+    private LearnLens lens;
+    private Button chip(String text, boolean on) { Button b = Nav.pill(this, text, on); b.setTextSize(12); b.setMinHeight(0); b.setMinimumHeight(0); b.setPadding(8, 0, 8, 0); return b; }
+    private LinearLayout.LayoutParams chipLp() { LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, 84, 1); l.leftMargin = 5; l.rightMargin = 5; return l; }
+
+    /** The camera picture fills the square view stretched; undo the stretch and keep its centre square, which is exactly the brain's view. */
+    private void fitPreview(Size ys) {
+        float vw = preview.getWidth(), vh = preview.getHeight(); if (vw <= 0 || vh <= 0) return;
+        float k = (float) Math.max(ys.getWidth(), ys.getHeight()) / Math.min(ys.getWidth(), ys.getHeight());
+        android.graphics.Matrix mx = new android.graphics.Matrix();
+        if (sensorOrientation % 180 != 0) mx.setScale(1, k, vw / 2, vh / 2); else mx.setScale(k, 1, vw / 2, vh / 2);
+        preview.setTransform(mx);
+    }
     private android.app.AlertDialog settings;
 
     private void markSize() { sizeBtn.setText(Brain.RES_NAMES[resIdx] + " · " + Brain.WIDTH_NAMES[widthIdx] + "  ⚙"); }
@@ -299,6 +345,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         try {
             SurfaceTexture st = preview.getSurfaceTexture();
             st.setDefaultBufferSize(ys.getWidth(), ys.getHeight());
+            runOnUiThread(() -> fitPreview(ys));
             Surface prev = new Surface(st);
             CaptureRequest.Builder rb = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             rb.addTarget(prev); rb.addTarget(reader.getSurface());
@@ -431,6 +478,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     }
 
     private void saveBrain(Brain b, String kind) {
+        if (!b.finite()) return;   // never overwrite a good saved brain with one whose learning blew up
         try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile(kind))))) { b.save(o); }
         catch (Exception ignored) { }
     }
@@ -465,7 +513,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         catch (Exception ignored) { }
     }
 
-    private void setMsg(String m) { Snap s = snap; s.msg = m; dash.postInvalidate(); }
+    private void setMsg(String m) { Snap s = snap; s.msg = m; dash.postInvalidate(); if (lens != null) lens.postInvalidate(); }
 
     /** The learning loop: sample moments from the last minute, learn, and refresh the visuals. */
     /** Sets up the GPU engine (with a self-test against the CPU engine), runs the learning loop, then brings everything back from the GPU. */
@@ -571,6 +619,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private void trainSteps(final int B, GpuBrain gm, String engine, Brain mo, Brain bl, Snap prev, double eC, double eB, double eM, long steps, long t0, long s0,
                             float[] hC, float[] hB, float[] hM, String msg, java.util.concurrent.ExecutorService blindExec) {
         long lastViz = 0, lastHist = 0; double eT = 0; boolean calSaved = false;
+        final Guard gMo = new Guard(mo), gBl = new Guard(bl);   // if learning blows up (NaN), go back to the last good copy and slow down
         final ParallaxSeg pseg = new ParallaxSeg(6);   // outlines of things from motion parallax; a fresh one per run (detail change, New brain, resume)
         java.util.concurrent.Future<Float> blindPending = null;   // the blind twin's step on the processor, if still running
         long viewsM = 0, viewsB = 0;   // views each brain has learned from since this start
@@ -631,7 +680,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     // With the GPU on the main brain, the blind twin learns on the processor alongside, from the same moments,
                     // but never holds the GPU up: if its last step is still running, this batch goes without it.
                     if (useBlind && gm != null) {
-                        if (blindPending != null && blindPending.isDone()) { lb = blindPending.get(); blindGot = true; blindPending = null; viewsB += Math.min(B, Brain.batchFor(resIdx, widthIdx)); }
+                        if (blindPending != null && blindPending.isDone()) { lb = blindPending.get(); if (gBl.check(lb, null)) lb = (float) eB; blindGot = true; blindPending = null; viewsB += Math.min(B, Brain.batchFor(resIdx, widthIdx)); }
                         if (blindPending == null) {
                             int nb = Math.min(B, Brain.batchFor(resIdx, widthIdx));
                             final float[][] fx = Arrays.copyOf(xs, nb), fz = Arrays.copyOf(zs, nb), fy = Arrays.copyOf(ys, nb);
@@ -639,7 +688,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
                         }
                     }
                     lm = gm != null ? gm.train(xw, as, ys) : mo.train(xw, as, ys);
-                    if (useBlind && gm == null) { lb = bl.train(xs, zs, ys); blindGot = true; viewsB += B; }
+                    if (gMo.check(lm, gm)) lm = (float) eM;   // this step blew up: the brain went back to its last good copy
+                    if (useBlind && gm == null) { lb = bl.train(xs, zs, ys); if (gBl.check(lb, null)) lb = (float) eB; blindGot = true; viewsB += B; }
                     viewsM += B;
                 }
                 catch (Exception e) { blindExec.shutdownNow(); return; }   // brain was shut down (size switch / leaving the screen)
@@ -690,13 +740,13 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     ParallaxSeg.Result pr = pseg.update(oldTurned, cur, mo.S, focal, Rt);   // needs no trained brain
                     sn.moving = pr.at(pr.moving, mo.S); sn.regions = pr.at(pr.labels, mo.S);
                 }
-                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine;
+                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + gMo.note();
                 sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = B;
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
                 sn.eCopy = eC; sn.eBlind = eB; sn.eMotion = eM; sn.eTurn = eT; sn.blindShare = viewsM > 0 ? (double) viewsB / viewsM : 1; sn.calSettled = calib.settled(); sn.msg = msg;
                 snap = sn;
-                dash.postInvalidate();
+                dash.postInvalidate(); if (lens != null) lens.postInvalidate();
             }
         }
     }

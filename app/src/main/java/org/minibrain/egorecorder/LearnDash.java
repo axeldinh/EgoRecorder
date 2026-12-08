@@ -1,7 +1,6 @@
 package org.minibrain.egorecorder;
 
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -12,22 +11,12 @@ import android.view.View;
 import java.util.Locale;
 import java.util.function.Supplier;
 
-/** The Learn screen's dashboard: the three views with outlines, learning curves, stats and first-layer filters. */
+/** The Learn screen's dashboard under the big view: learning curves, stats and first-layer filters. */
 final class LearnDash extends View {
-private final Supplier<LearnActivity.Snap> source;
+    private final Supplier<LearnActivity.Snap> source;
     final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG), px = new Paint();
     final float d = getResources().getDisplayMetrics().density;
     LearnDash(Context c, Supplier<LearnActivity.Snap> source) { super(c); this.source = source; px.setFilterBitmap(false); }
-
-    Bitmap img(float[] v, int s, boolean heat) {
-        int[] c = new int[s * s];
-        for (int k = 0; k < s * s; k++) {
-            float x = Math.max(0, Math.min(1, v[k]));
-            if (heat) { x = Math.min(1, x * 3); c[k] = Color.rgb((int) (255 * Math.min(1, x * 2)), (int) (255 * Math.max(0, x * 2 - 1)), (int) (90 * (1 - x))); }
-            else c[k] = Colour.argb(v, s, k);
-        }
-        return Bitmap.createBitmap(c, s, s, Bitmap.Config.ARGB_8888);
-    }
 
     void label(Canvas cv, String s, float x, float y, int col, float size, boolean bold) {
         p.setColor(col); p.setTextSize(size * d); p.setFakeBoldText(bold); p.setStyle(Paint.Style.FILL); cv.drawText(s, x, y, p);
@@ -37,34 +26,7 @@ private final Supplier<LearnActivity.Snap> source;
         LearnActivity.Snap s = source.get();
         float W = getWidth(), H = getHeight(), m = 12 * d;
         cv.drawColor(0xFF0B110E);
-        // --- row of three views
-        float gap = 8 * d, tw = (W - 2 * m - 2 * gap) / 3f, y0 = 22 * d;
-        String[] names = {"Sees now (lines: things, pink: moving)", "Imagined 0.2 s ago", "Surprise"};
-        for (int i = 0; i < 3; i++) {
-            float x = m + i * (tw + gap);
-            label(cv, names[i], x, y0 - 6 * d, 0xFFB9CDC0, 12, false);
-            RectF r = new RectF(x, y0, x + tw, y0 + tw);
-            p.setColor(0xFF000000); cv.drawRect(r, p);
-            float[] v = i == 0 ? s.now : i == 1 ? s.imagined : s.surprise;
-            if (v != null && s.S > 0 && v.length >= s.S * s.S) cv.drawBitmap(img(v, s.S, i == 2), null, r, px);
-            if (i == 0 && s.regions != null && s.regions.length == s.S * s.S) {   // thin white lines where one thing ends and another starts
-                float cs = tw / s.S; p.setColor(0x99FFFFFF);
-                for (int yy = 0; yy < s.S; yy++) for (int xx = 0; xx < s.S; xx++) {
-                    int q = yy * s.S + xx;
-                    if (xx < s.S - 1 && s.regions[q] != s.regions[q + 1]) cv.drawRect(x + (xx + 1) * cs - cs * 0.25f, y0 + yy * cs, x + (xx + 1) * cs + cs * 0.25f, y0 + (yy + 1) * cs, p);
-                    if (yy < s.S - 1 && s.regions[q] != s.regions[q + s.S]) cv.drawRect(x + xx * cs, y0 + (yy + 1) * cs - cs * 0.25f, x + (xx + 1) * cs, y0 + (yy + 1) * cs + cs * 0.25f, p);
-                }
-            }
-            if (i == 0 && s.moving != null && s.moving.length == s.S * s.S) {
-                float cs = tw / s.S; p.setColor(0xFFFF4FA3);
-                for (int yy = 0; yy < s.S; yy++) for (int xx = 0; xx < s.S; xx++) {
-                    int q = yy * s.S + xx; if (s.moving[q] == 0) continue;
-                    boolean edge = xx == 0 || yy == 0 || xx == s.S - 1 || yy == s.S - 1 || s.moving[q - 1] == 0 || s.moving[q + 1] == 0 || s.moving[q - s.S] == 0 || s.moving[q + s.S] == 0;
-                    if (edge) cv.drawRect(x + xx * cs, y0 + yy * cs, x + (xx + 1) * cs, y0 + (yy + 1) * cs, p);
-                }
-            }
-        }
-        float y = y0 + tw + 20 * d;
+        float y = 18 * d;
         // --- learning curves
         float ch = Math.max(90 * d, H - y - 150 * d);
         label(cv, "Prediction error (lower is better)", m, y, 0xFFEAF4EE, 13, true);
