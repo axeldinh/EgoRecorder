@@ -18,6 +18,13 @@ public final class MetalCheck {
             float[] gc = new float[cpu.P.length]; for (int b = 0; b < B; b++) { Brain.Pass p = cpu.new Pass(xs[b], as[b]); p.forward(); p.backward(ys[b], gc); }
             float[] gg = m.gradients(xs, as, ys);
             double num = 0, den = 0; for (int k = 0; k < gc.length; k++) { double d = gc[k] - gg[k]; num += d * d; den += (double) gc[k] * gc[k]; }
+            if (Math.sqrt(num / den) >= 1e-3) {   // where does it differ? per layer: weights, bias; then movement modulation
+                java.util.List<Brain.Conv> cs = cpu.convs();
+                for (int q = 0; q < cs.size(); q++) { Brain.Conv cv = cs.get(q);
+                    System.out.printf("    conv %d (ci %d co %d st %d): weights %.1e  bias %.1e%n", q, cv.ci, cv.co, cv.st, rel(gc, gg, cv.off, cv.co * cv.ci * 9), rel(gc, gg, cv.bOff, cv.co)); }
+                System.out.printf("    FiLM G %.1e Gb %.1e B %.1e Bb %.1e%n", rel(gc, gg, cpu.offG, cpu.C2 * Brain.A), rel(gc, gg, cpu.offGb, cpu.C2), rel(gc, gg, cpu.offB, cpu.C2 * Brain.A), rel(gc, gg, cpu.offBb, cpu.C2));
+                Brain.Conv c0 = cs.get(0); System.out.printf("    first weights cpu %s%n    first weights metal %s%n", java.util.Arrays.toString(java.util.Arrays.copyOfRange(gc, c0.off, c0.off + 6)), java.util.Arrays.toString(java.util.Arrays.copyOfRange(gg, c0.off, c0.off + 6)));
+            }
             float[] pc = cpu.predict(xs[1], as[1]), pg = m.predict(xs[1], as[1]); double pd = 0; for (int k = 0; k < pc.length; k++) pd = Math.max(pd, Math.abs(pc[k] - pg[k]));
             // one Adam step each, then compare parameters
             cpu.train(xs, as, ys); m.train(xs, as, ys); m.syncAll();
@@ -36,4 +43,5 @@ public final class MetalCheck {
         }
         System.exit(ok ? 0 : 1);
     }
+    static double rel(float[] a, float[] b, int off, int len) { double n = 0, d = 0; for (int k = off; k < off + len; k++) { double e = a[k] - b[k]; n += e * e; d += (double) a[k] * a[k]; } return Math.sqrt(n / Math.max(d, 1e-30)); }
 }
