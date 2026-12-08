@@ -4,6 +4,8 @@ package org.minibrain.egorecorder;
  * OpenGL ES 3.1 compute shaders for training the predictor brain on the GPU.
  * Layout: activations are batch-major, [b][channel][y][x]. Every shader uses at most 4 storage buffers
  * (the minimum any GLES 3.1 GPU guarantees). Integer parameters arrive in u[0..7], floats in f[0..3].
+ * Fused steps (fewer passes over memory): f[0] = 1 makes a convolution apply ReLU as it writes, and makes a data-gradient
+ * or enlargement-gradient pass apply the ReLU mask of the layer below (its activations in Am).
  */
 final class GpuShaders {
     static final String HEAD = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform int u[8];\nuniform float f[4];\n";
@@ -22,13 +24,14 @@ final class GpuShaders {
         " for(int i=0;i<ci;i++){ int ib=(b*ci+i)*H*H, wb=off+(o*ci+i)*9;\n" +
         "  for(int ky=0;ky<3;ky++){ int iy=y*st+ky-1; if(iy<0||iy>=H) continue;\n" +
         "   for(int kx=0;kx<3;kx++){ int ix=x*st+kx-1; if(ix<0||ix>=H) continue; s+=P[wb+ky*3+kx]*X[ib+iy*H+ix]; } } }\n" +
-        " Y[id]=s; }\n";
+        " Y[id]=f[0]>0.5?max(s,0.0):s; }\n";
 
     /** din[b,i,y,x] = Σ_o Σ_k W·dout   u: B ci co st H off Ho ; 0 P, 1 dout, 2 din */
     static final String CONV_BWD_DATA = HEAD + "layout(local_size_x=64) in;\n" +
         "layout(std430,binding=0) readonly buffer BP{float P[];};\n" +
         "layout(std430,binding=1) readonly buffer BD{float D[];};\n" +
         "layout(std430,binding=2) writeonly buffer BO{float O[];};\n" +
+        "layout(std430,binding=3) readonly buffer BM{float Am[];};\n" +
         "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],Ho=u[6];\n" +
         " int id=int(gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u+gl_GlobalInvocationID.x); if(id>=B*ci*H*H) return;\n" +
         " int x=id%H, y=(id/H)%H, i=(id/(H*H))%ci, b=id/(H*H*ci);\n" +
@@ -36,7 +39,7 @@ final class GpuShaders {
         " for(int ky=0;ky<3;ky++){ int ty=y+1-ky; if(ty<0) continue; if(st==2){ if((ty&1)!=0) continue; ty>>=1; } if(ty>=Ho) continue;\n" +
         "  for(int kx=0;kx<3;kx++){ int tx=x+1-kx; if(tx<0) continue; if(st==2){ if((tx&1)!=0) continue; tx>>=1; } if(tx>=Ho) continue;\n" +
         "   for(int o=0;o<co;o++) s+=P[off+(o*ci+i)*9+ky*3+kx]*D[((b*co+o)*Ho+ty)*Ho+tx]; } }\n" +
-        " O[id]=s; }\n";
+        " O[id]=(f[0]>0.5&&Am[id]<=0.0)?0.0:s; }\n";
 
     /** one workgroup per (o,i): weight grads (and bias grad when i==0), summed over batch and positions.
      *  u: B ci co st H off bOff Ho ; 0 dout, 1 in, 2 G */
@@ -73,7 +76,7 @@ final class GpuShaders {
         "  for(int ky=0;ky<3;ky++){ int iy=y*st+ky-1; if(iy<0||iy>=H) continue;\n" +
         "   for(int kx=0;kx<3;kx++){ int ix=x*st+kx-1; if(ix<0||ix>=H) continue; float v=X[ib+iy*H+ix]; int t=i*9+ky*3+kx;\n" +
         "    for(int j=0;j<4;j++) if(j<n) s[j]+=P[off+(o0+j)*ci*9+t]*v; } } }\n" +
-        " for(int j=0;j<4;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=s[j]; }\n";
+        " for(int j=0;j<4;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=f[0]>0.5?max(s[j],0.0):s[j]; }\n";
 
     /** 4 input channels per thread (each output gradient loaded once, used 4×). id over B·ceil(ci/4)·H·H.
      *  u: B ci co st H off Ho ; 0 P, 1 dout, 2 din */
@@ -81,6 +84,7 @@ final class GpuShaders {
         "layout(std430,binding=0) readonly buffer BP{float P[];};\n" +
         "layout(std430,binding=1) readonly buffer BD{float D[];};\n" +
         "layout(std430,binding=2) writeonly buffer BO{float O[];};\n" +
+        "layout(std430,binding=3) readonly buffer BM{float Am[];};\n" +
         "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],Ho=u[6]; int cq=(ci+3)/4;\n" +
         " int id=" + GID + "; if(id>=B*cq*H*H) return;\n" +
         " int x=id%H, y=(id/H)%H, q=(id/(H*H))%cq, b=id/(H*H*cq); int i0=q*4; int n=min(4,ci-i0); vec4 s=vec4(0.0);\n" +
@@ -89,7 +93,7 @@ final class GpuShaders {
         "   int t=ky*3+kx;\n" +
         "   for(int o=0;o<co;o++){ float d=D[((b*co+o)*Ho+ty)*Ho+tx]; int wb=off+o*ci*9+t;\n" +
         "    for(int j=0;j<4;j++) if(j<n) s[j]+=P[wb+(i0+j)*9]*d; } } }\n" +
-        " for(int j=0;j<4;j++) if(j<n) O[((b*ci+i0+j)*H+y)*H+x]=s[j]; }\n";
+        " for(int j=0;j<4;j++) if(j<n){ int oi=((b*ci+i0+j)*H+y)*H+x; O[oi]=(f[0]>0.5&&Am[oi]<=0.0)?0.0:s[j]; } }\n";
 
     /** Weight grads, stage 1: one workgroup per (o, i, chunk of positions) writes 10 partial sums (9 taps + bias).
      *  u: B ci co st H chunks per Ho ; 0 dout, 1 in, 2 partial */
@@ -137,9 +141,9 @@ final class GpuShaders {
         "void main(){ int planes=u[0],H=u[1],H2=2*H; int id=int(gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u+gl_GlobalInvocationID.x); if(id>=planes*H2*H2) return;\n" +
         " int x=id%H2, y=(id/H2)%H2, c=id/(H2*H2); T[id]=S[(c*H+y/2)*H+x/2]; }\n";
     /** sum of 4 children   u: planes H ; 0 d(2H), 1 out(H) */
-    static final String UP_BACK = HEAD + "layout(local_size_x=64) in;\nlayout(std430,binding=0) readonly buffer BD{float D[];};\nlayout(std430,binding=1) writeonly buffer BO{float O[];};\n" +
+    static final String UP_BACK = HEAD + "layout(local_size_x=64) in;\nlayout(std430,binding=0) readonly buffer BD{float D[];};\nlayout(std430,binding=1) writeonly buffer BO{float O[];};\nlayout(std430,binding=2) readonly buffer BM{float Am[];};\n" +
         "void main(){ int planes=u[0],H=u[1],H2=2*H; int id=int(gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u+gl_GlobalInvocationID.x); if(id>=planes*H*H) return;\n" +
-        " int x=id%H, y=(id/H)%H, c=id/(H*H); int b0=(c*H2+2*y)*H2+2*x; O[id]=D[b0]+D[b0+1]+D[b0+H2]+D[b0+H2+1]; }\n";
+        " int x=id%H, y=(id/H)%H, c=id/(H*H); int b0=(c*H2+2*y)*H2+2*x; float v=D[b0]+D[b0+1]+D[b0+H2]+D[b0+H2+1]; O[id]=(f[0]>0.5&&Am[id]<=0.0)?0.0:v; }\n";
     /** f = e·(1+gb+G·a) + (bb+B·a)   u: B C n offG offGb offB offBb ; 0 P, 1 e, 2 f, 3 act(B×6) */
     static final String FILM_FWD = HEAD + "layout(local_size_x=64) in;\n" +
         "layout(std430,binding=0) readonly buffer BP{float P[];};\nlayout(std430,binding=1) readonly buffer BE{float E[];};\n" +
@@ -210,7 +214,7 @@ final class GpuShaders {
         "   float v0=sx[a],v1=sx[a+1],v2=sx[a+2],v3=sx[a+E],v4=sx[a+E+1],v5=sx[a+E+2],v6=sx[a+2*E],v7=sx[a+2*E+1],v8=sx[a+2*E+2];\n" +
         "   for(int j=0;j<8;j++){ int w=(j*4+c)*9; s[j]+=sw[w]*v0+sw[w+1]*v1+sw[w+2]*v2+sw[w+3]*v3+sw[w+4]*v4+sw[w+5]*v5+sw[w+6]*v6+sw[w+7]*v7+sw[w+8]*v8; } }\n" +
         "  barrier(); }\n" +
-        " if(live){ int y=ty*8+ly, x=tx*8+lx; for(int j=0;j<8;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=s[j]; } }\n";
+        " if(live){ int y=ty*8+ly, x=tx*8+lx; for(int j=0;j<8;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=f[0]>0.5?max(s[j],0.0):s[j]; } }\n";
 
     /** Data gradient: an 8×8 tile of din × 8 input channels per workgroup.
      *  groups: B·ceil(ci/8)·(H/8)².  u: B ci co st H off Ho ; 0 P, 1 dout, 2 din */
@@ -218,6 +222,7 @@ final class GpuShaders {
         "layout(std430,binding=0) readonly buffer BP{float P[];};\n" +
         "layout(std430,binding=1) readonly buffer BD{float D[];};\n" +
         "layout(std430,binding=2) writeonly buffer BO{float O[];};\n" +
+        "layout(std430,binding=3) readonly buffer BM{float Am[];};\n" +
         "shared float sd[400]; shared float sw[288];\n" +
         "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],Ho=u[6];\n" +
         " int nt=H/8, iq=(ci+7)/8; int g=" + WID + "; bool live=g<B*iq*nt*nt; int gg=live?g:0;\n" +
@@ -234,7 +239,7 @@ final class GpuShaders {
         "   else { int ay=ly+1-ky, ax=lx+1-kx; if(ay<0||ax<0||(ay&1)!=0||(ax&1)!=0) continue; dv=sd[c*EE+(ay/2+1)*E+(ax/2+1)]; }\n" +
         "   int w=c*9+ky*3+kx; for(int j=0;j<8;j++) s[j]+=sw[j*36+w]*dv; }\n" +
         "  barrier(); }\n" +
-        " if(live){ int y=ty*8+ly, x=tx*8+lx; for(int j=0;j<8;j++) if(j<ni) O[((b*ci+i0+j)*H+y)*H+x]=s[j]; } }\n";
+        " if(live){ int y=ty*8+ly, x=tx*8+lx; for(int j=0;j<8;j++) if(j<ni){ int oi=((b*ci+i0+j)*H+y)*H+x; O[oi]=(f[0]>0.5&&Am[oi]<=0.0)?0.0:s[j]; } } }\n";
 
     /** Weight gradient, stage 1: a workgroup owns 8 output × 4 input channels and a run of (sample, 8×8 tile) pairs;
      *  thread = (o, i, half of the tile's pixels) and sums all 9 taps (+ bias). Writes 32×10 partial sums.
@@ -294,12 +299,13 @@ final class GpuShaders {
         "  for(int ky=0;ky<3;ky++){ int iy=y*st+ky-1; if(iy<0||iy>=H) continue;\n" +
         "   for(int kx=0;kx<3;kx++){ int ix=x*st+kx-1; if(ix<0||ix>=H) continue; float v=texelFetch(TX,ib+iy*H+ix).x; int t=off+o0*ws+i*9+ky*3+kx;\n" +
         "    s+=v*vec4(texelFetch(TP,t).x, n>1?texelFetch(TP,t+ws).x:0.0, n>2?texelFetch(TP,t+2*ws).x:0.0, n>3?texelFetch(TP,t+3*ws).x:0.0); } } }\n" +
-        " for(int j=0;j<4;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=s[j]; }\n";
+        " for(int j=0;j<4;j++) if(j<n) Y[((b*co+o0+j)*Ho+y)*Ho+x]=f[0]>0.5?max(s[j],0.0):s[j]; }\n";
 
     /** textures 0 P, 1 dout ; storage 0 din.   u: B ci co st H off Ho */
     static final String CONV_BWD_DATA_X = HEADT + "layout(local_size_x=64) in;\n" +
         "layout(binding=0) uniform highp samplerBuffer TP;\nlayout(binding=1) uniform highp samplerBuffer TD;\n" +
         "layout(std430,binding=0) writeonly buffer BO{float O[];};\n" +
+        "layout(std430,binding=1) readonly buffer BM{float Am[];};\n" +
         "void main(){ int B=u[0],ci=u[1],co=u[2],st=u[3],H=u[4],off=u[5],Ho=u[6]; int cq=(ci+3)/4;\n" +
         " int id=" + GID + "; if(id>=B*cq*H*H) return;\n" +
         " int x=id%H, y=(id/H)%H, q=(id/(H*H))%cq, b=id/(H*H*cq); int i0=q*4; int n=min(4,ci-i0); vec4 s=vec4(0.0);\n" +
@@ -308,7 +314,7 @@ final class GpuShaders {
         "   int t=ky*3+kx;\n" +
         "   for(int o=0;o<co;o++){ float d=texelFetch(TD,((b*co+o)*Ho+ty)*Ho+tx).x; int wb=off+(o*ci+i0)*9+t;\n" +
         "    s+=d*vec4(texelFetch(TP,wb).x, n>1?texelFetch(TP,wb+9).x:0.0, n>2?texelFetch(TP,wb+18).x:0.0, n>3?texelFetch(TP,wb+27).x:0.0); } } }\n" +
-        " for(int j=0;j<4;j++) if(j<n) O[((b*ci+i0+j)*H+y)*H+x]=s[j]; }\n";
+        " for(int j=0;j<4;j++) if(j<n){ int oi=((b*ci+i0+j)*H+y)*H+x; O[oi]=(f[0]>0.5&&Am[oi]<=0.0)?0.0:s[j]; } }\n";
 
     /** Weight grads stage 1, texture reads.  textures 0 dout, 1 in ; storage 0 partial.  u: B ci co st H chunks per Ho */
     static final String CONV_BWD_W_PART_X = HEADT + "layout(local_size_x=64) in;\n" +

@@ -71,22 +71,26 @@ final class GpuBrain implements Trainer {
     private static int blocks(Brain.Conv c) { return ((c.co + 7) / 8) * ((c.ci + 3) / 4); }
     private static int chunksT(Brain.Conv c, int tiles) { return Math.max(1, Math.min(tiles, (512 + blocks(c) - 1) / blocks(c))); }
 
-    private void conv(Brain.Conv c, int in, int H, int out, int Bc) {
-        int Ho = H / c.st;
-        if (tiled) { int nt = Ho / 8; gl.run(pConvF, new int[]{bP, in, out}, new int[]{Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, null, Bc * ((c.co + 7) / 8) * nt * nt); return; }
+    static final float[] ON = {1f}, OFF = {0f};
+    /** convolution; relu = apply ReLU as it writes (one pass instead of two) */
+    private void conv(Brain.Conv c, int in, int H, int out, int Bc, boolean relu) {
+        int Ho = H / c.st; float[] f = relu ? ON : OFF;
+        if (tiled) { int nt = Ho / 8; gl.run(pConvF, new int[]{bP, in, out}, new int[]{Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho}, f, Bc * ((c.co + 7) / 8) * nt * nt); return; }
         int n = Bc * ((c.co + 3) / 4) * Ho * Ho;
         int[] u = {Bc, c.ci, c.co, c.st, H, c.off, c.bOff, Ho};
-        if (tex) gl.runT(pConvF, new int[]{out}, new int[]{bP, in}, u, null, groups(n));
-        else gl.run(pConvF, new int[]{bP, in, out}, u, null, groups(n));
+        if (tex) gl.runT(pConvF, new int[]{out}, new int[]{bP, in}, u, f, groups(n));
+        else gl.run(pConvF, new int[]{bP, in, out}, u, f, groups(n));
     }
-    /** weight grads into G (two stages); data grads into din (skipped if din < 0) */
-    private void convBack(Brain.Conv c, int in, int H, int dout, int din) {
+    /** weight grads into G (two stages); data grads into din (skipped if din < 0), masked by the ReLU of the layer below
+     *  when mask ≥ 0 (that layer's activations): one pass instead of two */
+    private void convBack(Brain.Conv c, int in, int H, int dout, int din, int mask) {
+        float[] f = mask >= 0 ? ON : OFF; int m = mask >= 0 ? mask : bP;   // something valid is bound even when unused
         int Ho = H / c.st;
         if (tiled) {
             int nt = Ho / 8, ch = chunksT(c, B * nt * nt);
             gl.run(pPart, new int[]{dout, in, bQ}, new int[]{B, c.ci, c.co, c.st, H, ch, 0, Ho}, null, blocks(c) * ch);
             gl.run(pReduce, new int[]{bQ, bG}, new int[]{c.co, c.ci, ch, c.off, c.bOff, 0, 0, 0}, null, groups(c.co * c.ci * 10));
-            if (din >= 0) { int ni = H / 8; gl.run(pConvBD, new int[]{bP, dout, din}, new int[]{B, c.ci, c.co, c.st, H, c.off, Ho, 0}, null, B * ((c.ci + 7) / 8) * ni * ni); }
+            if (din >= 0) { int ni = H / 8; gl.run(pConvBD, new int[]{bP, dout, din, m}, new int[]{B, c.ci, c.co, c.st, H, c.off, Ho, 0}, f, B * ((c.ci + 7) / 8) * ni * ni); }
             return;
         }
         int N = B * Ho * Ho, ch = chunks(c, N), per = (N + ch - 1) / ch;
@@ -95,8 +99,8 @@ final class GpuBrain implements Trainer {
         else gl.run(pPart, new int[]{dout, in, bQ}, up, null, c.co * c.ci * ch);
         gl.run(pReduce, new int[]{bQ, bG}, new int[]{c.co, c.ci, ch, c.off, c.bOff, 0, 0, 0}, null, groups(c.co * c.ci * 10));
         if (din >= 0) {
-            if (tex) gl.runT(pConvBD, new int[]{din}, new int[]{bP, dout}, ud, null, groups(B * ((c.ci + 3) / 4) * H * H));
-            else gl.run(pConvBD, new int[]{bP, dout, din}, ud, null, groups(B * ((c.ci + 3) / 4) * H * H));
+            if (tex) gl.runT(pConvBD, new int[]{din, m}, new int[]{bP, dout}, ud, f, groups(B * ((c.ci + 3) / 4) * H * H));
+            else gl.run(pConvBD, new int[]{bP, dout, din, m}, ud, f, groups(B * ((c.ci + 3) / 4) * H * H));
         }
     }
     private void relu(int a, int n) { gl.run(pRelu, new int[]{a}, new int[]{n, 0, 0, 0, 0, 0, 0, 0}, null, groups(n)); }
@@ -107,19 +111,19 @@ final class GpuBrain implements Trainer {
     /** forward pass for the first Bc samples already in bX / bA; result in bOut */
     private void forward(int Bc) {
         final int S = br.S, L = br.L, C2 = br.C2;
-        conv(br.cin, bX, S, bEnc[0], Bc); relu(bEnc[0], size(0, Bc));
-        for (int k = 1; k <= L; k++) { conv(br.down[k], bEnc[k - 1], br.hs(k - 1), bEnc[k], Bc); relu(bEnc[k], size(k, Bc)); }
+        conv(br.cin, bX, S, bEnc[0], Bc, true);
+        for (int k = 1; k <= L; k++) conv(br.down[k], bEnc[k - 1], br.hs(k - 1), bEnc[k], Bc, true);
         int hc = br.hs(L), nc = hc * hc, szc = Bc * C2 * nc;
         gl.run(pFilm, new int[]{bP, bEnc[L], bF, bA}, new int[]{Bc, C2, nc, br.offG, br.offGb, br.offB, br.offBb, 0}, null, groups(szc));
-        conv(br.cb1, bF, hc, bB1, Bc); relu(bB1, szc);
-        conv(br.cb2, bB1, hc, bDec[L], Bc); relu(bDec[L], szc);
+        conv(br.cb1, bF, hc, bB1, Bc, true);
+        conv(br.cb2, bB1, hc, bDec[L], Bc, true);
         for (int k = L; k >= 1; k--) {
             int h = br.hs(k);
             gl.run(pUp, new int[]{bDec[k], bUps[k]}, new int[]{Bc * C2, h, 0, 0, 0, 0, 0, 0}, null, groups(Bc * C2 * 4 * h * h));
-            conv(br.up[k], bUps[k], br.hs(k - 1), bDec[k - 1], Bc);
+            conv(br.up[k], bUps[k], br.hs(k - 1), bDec[k - 1], Bc, false);
             add(bDec[k - 1], bEnc[k - 1], size(k - 1, Bc)); relu(bDec[k - 1], size(k - 1, Bc));
         }
-        conv(br.cout, bDec[0], S, bOut, Bc); add(bOut, bX, Bc * br.K * S * S);
+        conv(br.cout, bDec[0], S, bOut, Bc, false); add(bOut, bX, Bc * br.K * S * S);
     }
 
     /** One learning step on the GPU (same maths as Brain.train). Returns the most recent measured loss (refreshed every few steps). */
@@ -135,28 +139,26 @@ final class GpuBrain implements Trainer {
         // ---------------- backward
         int np = br.P.length, hc = br.hs(L), szc = B * C2 * hc * hc;
         gl.run(pZero, new int[]{bG}, new int[]{np, 0, 0, 0, 0, 0, 0, 0}, null, groups(np));
-        convBack(br.cout, bDec[0], S, bDOut, bDDec[0]);
-        reluBack(bDDec[0], bDec[0], size(0, B));
+        convBack(br.cout, bDec[0], S, bDOut, bDDec[0], bDec[0]);
         gl.copy(bDDec[0], bDEnc[0], size(0, B));
         for (int k = 1; k <= L; k++) {
-            convBack(br.up[k], bUps[k], br.hs(k - 1), bDDec[k - 1], bDU[k]);
+            convBack(br.up[k], bUps[k], br.hs(k - 1), bDDec[k - 1], bDU[k], -1);
             int h = br.hs(k);
-            gl.run(pUpB, new int[]{bDU[k], bDDec[k]}, new int[]{B * C2, h, 0, 0, 0, 0, 0, 0}, null, groups(B * C2 * h * h));
-            reluBack(bDDec[k], bDec[k], size(k, B));
+            gl.run(pUpB, new int[]{bDU[k], bDDec[k], bDec[k]}, new int[]{B * C2, h, 0, 0, 0, 0, 0, 0}, ON, groups(B * C2 * h * h));
             if (k < L) gl.copy(bDDec[k], bDEnc[k], size(k, B));
         }
-        convBack(br.cb2, bB1, hc, bDDec[L], bDB1); reluBack(bDB1, bB1, szc);
-        convBack(br.cb1, bF, hc, bDB1, bDF);
+        convBack(br.cb2, bB1, hc, bDDec[L], bDB1, bB1);
+        convBack(br.cb1, bF, hc, bDB1, bDF, -1);
         int[] fu = {B, C2, hc * hc, br.offG, br.offGb, br.offB, br.offBb, 0};
         gl.run(pFilmDe, new int[]{bP, bDF, bDEnc[L], bA}, fu, null, groups(szc));
         gl.run(pFilmP, new int[]{bEnc[L], bDF, bA, bG}, fu, null, C2);
         for (int k = L; k >= 1; k--) {
             reluBack(bDEnc[k], bEnc[k], size(k, B));
-            convBack(br.down[k], bEnc[k - 1], br.hs(k - 1), bDEnc[k], bDU[k]);
+            convBack(br.down[k], bEnc[k - 1], br.hs(k - 1), bDEnc[k], bDU[k], -1);
             add(bDEnc[k - 1], bDU[k], size(k - 1, B));
         }
         reluBack(bDEnc[0], bEnc[0], size(0, B));
-        convBack(br.cin, bX, S, bDEnc[0], -1);
+        convBack(br.cin, bX, S, bDEnc[0], -1, -1);
         // ---------------- Adam
         br.t++;
         float c1b = 1 - (float) Math.pow(0.9, br.t), c2b = 1 - (float) Math.pow(0.999, br.t);
