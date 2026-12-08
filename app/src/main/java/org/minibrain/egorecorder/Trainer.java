@@ -12,6 +12,8 @@ interface Trainer {
     float[] gradients(float[][] xs, float[][] as, float[][] ys);
     /** bring parameters and Adam moments back into the Brain (before saving) */
     void syncAll();
+    /** send the Brain's parameters and Adam moments to the engine (after going back to a good copy) */
+    void uploadAll();
     /** bring parameters back into the Brain */
     void syncParams();
 }

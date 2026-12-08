@@ -191,5 +191,6 @@ final class GpuBrain implements Trainer {
 
     /** bring parameters (and Adam moments) back to the CPU brain — before saving */
     public void syncAll() { int n = br.P.length; gl.read(bP, br.P, n); gl.read(bM, br.m, n); gl.read(bV, br.v, n); }
+    public void uploadAll() { int n = br.P.length; gl.write(bP, br.P, n); gl.write(bM, br.m, n); gl.write(bV, br.v, n); }
     public void syncParams() { gl.read(bP, br.P, br.P.length); }
 }

@@ -47,6 +47,7 @@ final class MetalBrain implements Trainer {
     @Override public float[] firstFilters() { syncParams(); return br.firstFilters(); }
     @Override public float[] gradients(float[][] xs, float[][] as, float[][] ys) { float[] g = new float[br.P.length]; gradients(h, which, pack(xs, n), pack(ys, n), pack(as, Brain.A), g); return g; }
     @Override public void syncAll() { getState(h, which, br.P, br.m, br.v); }
+    @Override public void uploadAll() { setState(h, which, br.P, br.m, br.v); }
     @Override public void syncParams() { getState(h, which, br.P, null, null); }
     void close() { if (h != 0) release(h); h = 0; }
 }

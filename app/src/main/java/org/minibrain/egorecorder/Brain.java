@@ -332,19 +332,25 @@ public final class Brain {
         int magic = in.readInt();
         if (magic == MAGIC_GREY && K != 1) {
             Brain g = new Brain(resIdx, widthIdx, 1, 1, 1);
-            try { if (in.readInt() != resIdx || in.readInt() != widthIdx || in.readInt() != g.P.length) return false; g.readBody(in); migrate(g); return true; }
+            try { if (in.readInt() != resIdx || in.readInt() != widthIdx || in.readInt() != g.P.length || !g.readBody(in)) return false; migrate(g); return true; }
             finally { g.shutdown(); }
         }
         if (magic != (K == 1 ? MAGIC_GREY : MAGIC_COLOUR) || in.readInt() != resIdx || in.readInt() != widthIdx || in.readInt() != P.length) return false;
-        readBody(in);
+        return readBody(in);
+    }
+    /** reads parameters and Adam moments; a saved brain whose learning had blown up (NaN/infinity) is refused and this one is left as it was */
+    private boolean readBody(DataInputStream in) throws IOException {
+        int t1 = in.readInt(); float[] p = new float[P.length], m1 = new float[P.length], v1 = new float[P.length];
+        for (int k = 0; k < P.length; k++) p[k] = in.readFloat();
+        for (int k = 0; k < P.length; k++) m1[k] = in.readFloat();
+        for (int k = 0; k < P.length; k++) v1[k] = in.readFloat();
+        if (!allFinite(p) || !allFinite(m1) || !allFinite(v1)) return false;
+        t = t1; System.arraycopy(p, 0, P, 0, P.length); System.arraycopy(m1, 0, m, 0, P.length); System.arraycopy(v1, 0, v, 0, P.length);
         return true;
     }
-    private void readBody(DataInputStream in) throws IOException {
-        t = in.readInt();
-        for (int k = 0; k < P.length; k++) P[k] = in.readFloat();
-        for (int k = 0; k < P.length; k++) m[k] = in.readFloat();
-        for (int k = 0; k < P.length; k++) v[k] = in.readFloat();
-    }
+    static boolean allFinite(float[] a) { for (float x : a) if (!Float.isFinite(x)) return false; return true; }
+    /** false once learning has blown up (some parameter or Adam moment is NaN/infinite) */
+    public boolean finite() { return allFinite(P) && allFinite(m) && allFinite(v); }
     /** copy a grey brain's knowledge into this colour brain (same sizes): brightness in, brightness out; colour starts at zero */
     void migrate(Brain g) {
         java.util.Arrays.fill(m, 0); java.util.Arrays.fill(v, 0); t = g.t;
