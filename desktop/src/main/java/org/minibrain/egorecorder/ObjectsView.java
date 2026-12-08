@@ -53,6 +53,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
 
     private final Object frameLock = new Object(); private byte[][] frames = new byte[MAXF][]; private long fN = 0;
     private volatile int R = 64, resIdx;
+    private volatile SharedSight shared;   // the Learn tab's brain, lent for recognition (null until Learn has trained one)
     static final class Obj { String name; List<byte[]> views = new ArrayList<>(); volatile float[][] emb; }
     private final Object objLock = new Object(); private final List<Obj> objects = new ArrayList<>(); private final List<byte[]> pending = new ArrayList<>();
     private volatile boolean active = false, teaching = false, learning = true, showRegions = false, running = false;
@@ -125,8 +126,10 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
     private void startBrain() {
         R = 2 * WorldBrain.RES[resIdx];
         synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
+        shared = SharedSight.load(Ui.dir(), "brain_");   // what the Learn tab has learned (null if nothing yet)
         brain = new WorldBrain(resIdx, 1, 5, Ui.threads());
         if (brainFile().exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(brainFile())))) { brain.load(in); } catch (Exception ignored) { }
+        else if (shared != null) shared.startWorld(brain);   // a new Objects brain starts from the edges and textures Learn found
         synchronized (objLock) { for (Obj o : objects) o.emb = null; }
         running = true; worker = new Thread(this::loop, "objects"); worker.setPriority(Thread.NORM_PRIORITY - 1); worker.start();
     }
@@ -134,6 +137,7 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
         running = false; if (worker != null) try { worker.join(15000); } catch (InterruptedException ignored) { }
         if (save && brain != null) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }
         if (brain != null) brain.shutdown(); brain = null;
+        if (shared != null) shared.shutdown(); shared = null;
     }
 
     @Override public void onFrame(Webcam c, long t) {
@@ -157,16 +161,8 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
     }
     static float[] toF(byte[] b, float contrast, float bright) { float[] f = new float[b.length]; for (int k = 0; k < b.length; k++) f[k] = Math.max(0, Math.min(1, ((b[k] & 0xFF) / 255f - 0.5f) * contrast + 0.5f + bright)); return f; }
     static float[] norm(float[] e) { double s = 1e-9; for (float v : e) s += v * v; s = Math.sqrt(s); for (int k = 0; k < e.length; k++) e[k] /= s; return e; }
-    static float[] embed(WorldBrain b, byte[] crop, int cropSide) {
-        int S = b.S; byte[] c = cropSide == S ? crop : cropBytes(crop, cropSide, 0, 0, cropSide, S);
-        float[] z = b.describeDeep(toF(c, 1, 0)); int C = b.C2, nn = WorldBrain.G * WorldBrain.G;
-        float[] e = new float[C]; for (int ch = 0; ch < C; ch++) { float s = 0; for (int k = 0; k < nn; k++) s += z[ch * nn + k]; e[ch] = s / nn; }
-        norm(e);
-        byte[] t = cropBytes(c, S, 0, 0, S, 16); float[] tf = new float[256]; double m = 0;
-        for (int k = 0; k < 256; k++) { tf[k] = (t[k] & 0xFF) / 255f; m += tf[k]; } m /= 256; for (int k = 0; k < 256; k++) tf[k] -= m; norm(tf);
-        float[] out = new float[C + 256]; System.arraycopy(e, 0, out, 0, C); System.arraycopy(tf, 0, out, C, 256);
-        return norm(out);
-    }
+    /** Recognition description: own deep features + pixel template, joined with the Learn brain's (SharedSight), if one is trained. */
+    private float[] embed(WorldBrain b, byte[] crop, int cropSide, boolean live) { return SharedSight.embed(b, crop, cropSide, shared, live); }
     private float[] jitter(byte[] c) { return toF(c, 0.8f + 0.4f * rnd.nextFloat(), (rnd.nextFloat() - 0.5f) * 0.2f); }
     private float[] augCrop(byte[] v, int side, int S) { float sc = side * (0.7f + 0.3f * rnd.nextFloat()), x0 = rnd.nextFloat() * (side - sc), y0 = rnd.nextFloat() * (side - sc); return jitter(cropBytes(v, side, x0, y0, sc, S)); }
 
@@ -203,12 +199,12 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                 if (now - lastEmb > 3000) {
                     lastEmb = now; List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                     for (Obj o : objs) { List<byte[]> vs; synchronized (objLock) { vs = new ArrayList<>(o.views); }
-                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), MEM); o.emb = em; }
+                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), MEM, false); o.emb = em; }
                 }
                 if (now - lastRec > 150) {
                     lastRec = now; byte[] f; synchronized (frameLock) { f = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; }
                     if (f != null && f.length == n * n) {
-                        float[] q = embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM);
+                        float[] q = embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM, true);
                         List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                         float best = -1, second = -1; String bn = "";
                         for (Obj o : objs) { float[][] em = o.emb; if (em == null) continue; float mx = -1;
@@ -282,7 +278,8 @@ final class ObjectsView extends JPanel implements Webcam.Listener {
                 g.setColor(new Color(11, 17, 14, 210)); g.fillRoundRect(x0 + side / 2 - tw / 2 - 8, ry + rs + 8, tw + 16, 24, 10, 10);
                 g.setColor(Ui.SOFT); g.drawString(sub, x0 + side / 2 - tw / 2, ry + rs + 25); }
             g.setColor(Ui.MUTED);
-            g.drawString(String.format(Locale.US, "%s · %s brain · %,d learning steps · %.1f/s%s", cam.status, WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, learning ? " · learning from what it sees" : " · learning paused"), 16, 20);
+            g.drawString(String.format(Locale.US, "%s · %s brain · %,d learning steps · %.1f/s%s%s", cam.status, WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, learning ? " · learning from what it sees" : " · learning paused",
+                    shared == null ? "" : " · also sees with the Learn brain"), 16, 20);
         }
     }
 }

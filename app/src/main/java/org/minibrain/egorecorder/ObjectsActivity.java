@@ -87,6 +87,7 @@ public class ObjectsActivity extends Activity {
     private volatile int R = 64;          // stored frame side (= 2·S)
 
     private volatile int resIdx = 0;
+    private volatile SharedSight shared;   // the Learn screen's brain, lent for recognition (null until Learn has trained one)
     private WorldBrain brain; private Thread worker; private volatile boolean running = false;
     private volatile boolean learning = true, showRegions = false, teaching = false;
 
@@ -335,19 +336,9 @@ public class ObjectsActivity extends Activity {
     static float[] toF(byte[] b, float contrast, float bright) { float[] f = new float[b.length]; for (int k = 0; k < b.length; k++) f[k] = Math.max(0, Math.min(1, ((b[k] & 0xFF) / 255f - 0.5f) * contrast + 0.5f + bright)); return f; }
     static float[] norm(float[] e) { double s = 1e-9; for (float v : e) s += v * v; s = Math.sqrt(s); for (int k = 0; k < e.length; k++) e[k] /= s; return e; }
 
-    /** Description used for recognition: the brain's deep features pooled over the crop, joined with a small normalised pixel template. */
-    float[] embed(WorldBrain b, byte[] crop, int cropSide) {
-        int S = b.S; byte[] c = cropSide == S ? crop : cropBytes(crop, cropSide, 0, 0, cropSide, S);
-        float[] x = toF(c, 1, 0);
-        float[] z = b.describeDeep(x); int C = b.C2, nn = WorldBrain.G * WorldBrain.G;
-        float[] e = new float[C]; for (int ch = 0; ch < C; ch++) { float s = 0; for (int k = 0; k < nn; k++) s += z[ch * nn + k]; e[ch] = s / nn; }
-        norm(e);
-        byte[] t = cropBytes(c, S, 0, 0, S, 16); float[] tf = new float[256]; double m = 0;
-        for (int k = 0; k < 256; k++) { tf[k] = (t[k] & 0xFF) / 255f; m += tf[k]; } m /= 256; for (int k = 0; k < 256; k++) tf[k] -= m; norm(tf);
-        float[] out = new float[C + 256]; for (int k = 0; k < C; k++) out[k] = e[k] * W_DEEP; for (int k = 0; k < 256; k++) out[C + k] = tf[k] * W_TEMPLATE;
-        return norm(out);
-    }
-    static float W_DEEP = 1f, W_TEMPLATE = 1f;
+    /** Description used for recognition: the brain's deep features pooled over the crop, joined with a small normalised pixel
+     *  template and, once Learn has trained a brain, with that brain's description of the crop (SharedSight). */
+    float[] embed(WorldBrain b, byte[] crop, int cropSide, boolean live) { return SharedSight.embed(b, crop, cropSide, shared, live); }
 
     // ================================================================== brain
     private File brainFile() { return new File(getFilesDir(), "objbrain_r" + resIdx + ".bin"); }
@@ -356,9 +347,11 @@ public class ObjectsActivity extends Activity {
         int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1));
         R = 2 * WorldBrain.RES[resIdx];
         synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
+        shared = SharedSight.load(getFilesDir(), "brain_motion_");   // what the Learn screen has learned (null if nothing yet)
         brain = new WorldBrain(resIdx, 1, 5, threads);
         File f = brainFile();
         if (f.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) { brain.load(in); } catch (Exception ignored) { }
+        else if (shared != null) shared.startWorld(brain);   // a new Objects brain starts from the edges and textures Learn found
         audio = new AudioHead(brain.D, WorldBrain.G * WorldBrain.G, 11);
         File fa = audioFile();
         if (fa.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(fa)))) { if (!audio.load(in)) audio = new AudioHead(brain.D, WorldBrain.G * WorldBrain.G, 11); } catch (Exception ignored) { }
@@ -370,7 +363,9 @@ public class ObjectsActivity extends Activity {
         if (save && brain != null) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile())))) { brain.save(o); } catch (Exception ignored) { }
         if (save && audio != null && audio.steps() > 0) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(audioFile())))) { audio.save(o); } catch (Exception ignored) { }
         if (brain != null) brain.shutdown(); brain = null;
+        if (shared != null) shared.shutdown(); shared = null;
     }
+    private String sharedNote() { SharedSight sh = shared; return sh == null ? " · tip: train a brain in Learn to recognise better" : String.format(Locale.US, " · also sees with the Learn brain (%s, %,d steps)", sh.name(), sh.steps()); }
     private void switchRes(int ri) {
         if (ri == resIdx) return; stopBrain(true); resIdx = ri; getPreferences(MODE_PRIVATE).edit().putInt("res", ri).apply(); markRes(); startBrain();
     }
@@ -425,13 +420,13 @@ public class ObjectsActivity extends Activity {
                 if (now - lastEmb > 3000) {
                     lastEmb = now; List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                     for (Obj o : objs) { List<byte[]> vs; synchronized (objLock) { vs = new ArrayList<>(o.views); }
-                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), MEM); o.emb = em; }
+                        float[][] em = new float[vs.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, vs.get(k), MEM, false); o.emb = em; }
                 }
                 // ---- recognise what is in the reticle, and (optionally) find regions
                 if (now - lastRec > 150) {
                     lastRec = now; byte[] f; synchronized (frameLock) { f = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; }
                     if (f != null && f.length == n * n) {
-                        float[] q = embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM);
+                        float[] q = embed(b, cropBytes(f, n, n / 4f, n / 4f, n / 2f, MEM), MEM, true);
                         List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
                         float best = -1, second = -1; String bn = "";
                         for (Obj o : objs) { float[][] em = o.emb; if (em == null) continue; float mx = -1;
@@ -459,7 +454,7 @@ public class ObjectsActivity extends Activity {
                     s.msg = teaching ? "Teaching: " + pending.size() + " views — move slowly around it" : null;
                     snap = s; overlay.postInvalidate();
                     runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s · %s engine%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, NativeConv.OK ? "native" : "Java",
-                            (learning ? " · learning from what you look at" : " · learning paused") + hearing)));
+                            (learning ? " · learning from what you look at" : " · learning paused") + hearing + sharedNote())));
                 }
             } catch (RuntimeException e) { return; }
             catch (InterruptedException e) { return; }

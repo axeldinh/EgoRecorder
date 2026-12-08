@@ -47,6 +47,8 @@ final class LearnView extends JPanel implements Webcam.Listener {
     private volatile boolean active = false, paused = false, useGpu, dreamRequest = false;
     private Brain brain; private Thread trainer; private volatile boolean training = false;
     private final Random rnd = new Random();
+    /** long-term memory: moments drawn evenly from everything seen; a share of every batch is replayed from it */
+    private volatile Reservoir memory;
 
     static final class Snap {
         float[] now, imagined, surprise, filters; int S, C1, res, width, batch = 1; long steps; double sps;
@@ -75,7 +77,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         imagineBtn.addActionListener(e -> dreamRequest = true);
         freshBtn.addActionListener(e -> {
             if (JOptionPane.showConfirmDialog(this, "Erase what the " + Brain.RES_NAMES[resIdx] + " " + Brain.WIDTH_NAMES[widthIdx] + " brain has learned?", "New brain", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
-            stopBrain(false); brainFile().delete(); historyFile().delete(); startBrain();
+            stopBrain(false); brainFile().delete(); historyFile().delete(); memoryFile().delete(); startBrain();
         });
         add(bar, BorderLayout.NORTH); add(dash, BorderLayout.CENTER);
     }
@@ -87,11 +89,15 @@ final class LearnView extends JPanel implements Webcam.Listener {
 
     private File brainFile() { return new File(Ui.dir(), "brain_r" + resIdx + "_w" + widthIdx + ".bin"); }
     private File historyFile() { return new File(Ui.dir(), "history_r" + resIdx + "_w" + widthIdx + ".bin"); }
+    private File memoryFile() { return new File(Ui.dir(), "memory_r" + resIdx + "_w" + widthIdx + ".bin"); }
 
     private void startBrain() {
         S = Brain.RES[resIdx];
         synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
         brain = new Brain(resIdx, widthIdx, 1, Ui.threads());
+        Reservoir mem = new Reservoir(Reservoir.capFor(MAXF), Colour.bytes(S), System.nanoTime());
+        if (memoryFile().exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(memoryFile())))) { mem.load(in); } catch (Exception ignored) { }
+        memory = mem;
         if (brainFile().exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(brainFile())))) { brain.load(in); } catch (Exception ignored) { }
         Snap sn = new Snap(); sn.steps = brain.steps(); sn.res = resIdx; sn.width = widthIdx;
         if (historyFile().exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(historyFile())))) {
@@ -110,6 +116,8 @@ final class LearnView extends JPanel implements Webcam.Listener {
             try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(historyFile())))) {
                 o.writeInt(s.hCopy.length); for (float v : s.hCopy) o.writeFloat(v); for (float v : s.hBrain) o.writeFloat(v);
             } catch (Exception ignored) { }
+            Reservoir mem = memory;
+            if (mem != null) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(memoryFile())))) { mem.save(o); } catch (Exception ignored) { }
         }
         if (brain != null) brain.shutdown(); brain = null;
     }
@@ -210,6 +218,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
         Snap prev = snap; double eC = prev.eCopy, eB = prev.eBrain; long steps = br.steps(), s0 = steps, t0 = System.currentTimeMillis(), lastViz = 0, lastHist = 0;
         float[] hC = prev.hCopy, hB = prev.hBrain; String msg = prev.msg; float[] zero = new float[Brain.A];
         float[][] dream = null; long dreamStart = 0;
+        long offered; synchronized (frameLock) { offered = fN - 1; }   // frames up to here have been offered to long-term memory
         while (training) {
             long now = System.currentTimeMillis(); long avail; synchronized (frameLock) { avail = fN; }
             if (dreamRequest) {
@@ -225,6 +234,22 @@ final class LearnView extends JPanel implements Webcam.Listener {
             boolean trained = false;
             if (!paused && avail > 40) {
                 float[][] xs = new float[B][], ys = new float[B][], as = new float[B][]; int got = 0;
+                Reservoir mem = memory;
+                if (mem != null) {
+                    // every new moment is offered once to long-term memory (once its view 0.2 s later has arrived)
+                    for (long i = Math.max(offered + 1, avail - MAXF + 2); i < avail - 2; i++) {
+                        long j; byte[] xb, yb;
+                        synchronized (frameLock) { if (frameT[(int) ((avail - 1) % MAXF)] - frameT[(int) (i % MAXF)] < HORIZON_NS + 60_000_000L) break;
+                            j = partner(i, avail); xb = frames[(int) (i % MAXF)]; yb = j < 0 ? null : frames[(int) (j % MAXF)]; }
+                        offered = i;
+                        if (xb != null && yb != null) mem.offer(xb, zero, yb);
+                    }
+                    // a share of the batch replayed from long-term memory, the rest from the last half minute
+                    for (int q = mem.share(B); got < q; ) {
+                        byte[][] m = mem.sample(new float[Brain.A]); if (m == null) break;
+                        xs[got] = Colour.toF(m[0], br.S); ys[got] = Colour.toF(m[1], br.S); as[got] = zero; got++;
+                    }
+                }
                 for (int tries = 0; tries < B * 6 && got < B; tries++) {
                     long lo = Math.max(0, avail - MAXF + 2), hi = avail - 2; if (hi <= lo) break;
                     long i = lo + (long) (rnd.nextDouble() * (hi - lo)), j; byte[] xb, yb;
