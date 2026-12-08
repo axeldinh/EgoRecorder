@@ -71,6 +71,30 @@ public final class Brain {
     final ExecutorService pool;
     final int threads;
 
+    // ------------------------------------------------------------------ JEPA-style learning (off by default)
+    /** Weight of the latent loss: the core (after the movement, before its relu) must predict the next view's encoding by a
+     *  slowly-moving copy of the encoder (exponential average of its weights, no gradient; LayerNorm per position), as in
+     *  BYOL / I-JEPA / V-JEPA. 0 = off (pixel learning only, as before). Processor engine only. */
+    float latentW = 0f;
+    /** latent weight of the "Hybrid" learning setting in the apps (best on COIL-100 of those tried, see LatentTest) */
+    public static final float HYBRID_W = 0.05f;
+    /** true: the pixel error only teaches the decoder (up path and last conv) how to draw; the encoder and the movement core
+     *  learn only from the latent loss (pure JEPA). false: both losses shape everything (hybrid). */
+    boolean detach = false;
+    float ema = 0.99f;
+    /** target encoder: same layout as P[0, encEnd) */
+    float[] T;
+    final int encEnd;
+    volatile float lastLatent = 0f;
+    /** Turns latent learning on (w > 0) or off. The target encoder starts as a copy of the current encoder. */
+    public void setLatent(float w, boolean detachPixels) {
+        latentW = w; detach = w > 0 && detachPixels;
+        if (w > 0 && T == null) T = java.util.Arrays.copyOf(P, encEnd);
+    }
+    public boolean latent() { return latentW > 0; }
+    /** mean latent loss of the last learning step (0 when off) */
+    public float latentLoss() { return lastLatent; }
+
     public Brain(int resIdx, int widthIdx, long seed, int threads) { this(resIdx, widthIdx, seed, threads, Colour.K); }
     /** channels = 1: the older grey brains (only to read their saved files) */
     Brain(int resIdx, int widthIdx, long seed, int threads, int channels) {
@@ -81,6 +105,7 @@ public final class Brain {
         cin = new Conv(K, C1, 1, off); off += cin.size();
         down = new Conv[L + 1]; up = new Conv[L + 1];
         for (int k = 1; k <= L; k++) { down[k] = new Conv(k == 1 ? C1 : C2, C2, 2, off); off += down[k].size(); }
+        encEnd = off;
         cb1 = new Conv(C2, C2, 1, off); off += cb1.size();
         cb2 = new Conv(C2, C2, 1, off); off += cb2.size();
         for (int k = L; k >= 1; k--) { up[k] = new Conv(C2, k == 1 ? C1 : C2, 1, off); off += up[k].size(); }
@@ -207,7 +232,7 @@ public final class Brain {
 
     // ------------------------------------------------------------------ one sample
     final class Pass {
-        final float[] x, a; float[][] enc, dec, ups; float[] f, gam, b1, out;
+        final float[] x, a; float[][] enc, dec, ups; float[] f, gam, b1, out, z; float lat;
         Pass(float[] x, float[] a) { this.x = x; this.a = a; }
         float[] forward() {
             enc = new float[L + 1][]; dec = new float[L + 1][]; ups = new float[L + 1][];
@@ -223,7 +248,7 @@ public final class Brain {
             f = new float[C2 * n];
             for (int c = 0; c < C2; c++) for (int k = 0; k < n; k++) f[c * n + k] = enc[L][c * n + k] * gam[c] + bet[c];
             b1 = cb1.fwd(P, f, Hc); relu(b1);
-            dec[L] = cb2.fwd(P, b1, Hc); relu(dec[L]);
+            dec[L] = cb2.fwd(P, b1, Hc); if (latentW > 0) z = dec[L].clone(); relu(dec[L]);
             for (int k = L; k >= 1; k--) {
                 ups[k] = upS(dec[k], C2, hs(k));
                 float[] d = up[k].fwd(P, ups[k], hs(k - 1)), e = enc[k - 1];
@@ -240,12 +265,18 @@ public final class Brain {
             float[][] dEnc = new float[L + 1][];
             float[] dDec = cout.bwd(P, g, dec[0], S, dOut);
             reluBack(dDec, dec[0]);
-            dEnc[0] = dDec.clone();                                   // skip into enc0
+            dEnc[0] = detach ? new float[dDec.length] : dDec.clone();   // skip into enc0
             for (int k = 1; k <= L; k++) {
                 float[] dU = up[k].bwd(P, g, ups[k], hs(k - 1), dDec);
                 dDec = upBack(dU, C2, hs(k));
                 reluBack(dDec, dec[k]);
-                if (k < L) dEnc[k] = dDec.clone();                    // skip into enc_k
+                if (k < L) dEnc[k] = detach ? new float[dDec.length] : dDec.clone();   // skip into enc_k
+            }
+            if (detach) java.util.Arrays.fill(dDec, 0f);              // the drawing doesn't shape the core
+            if (latentW > 0) {                                        // the core predicts the target encoding of the next view
+                float[] tg = targetEncode(y); int nz = z.length; float sl = 0;
+                for (int q = 0; q < nz; q++) { float e = z[q] - tg[q]; sl += e * e; dDec[q] += latentW * 2 * e / nz; }
+                lat = sl / nz;
             }
             float[] db1 = cb2.bwd(P, g, b1, hs(L), dDec); reluBack(db1, b1);
             float[] df = cb1.bwd(P, g, f, hs(L), db1);
@@ -269,6 +300,31 @@ public final class Brain {
     }
 
     public float[] predict(float[] x, float[] a) { return new Pass(x, a).forward(); }
+
+    /** The slow (target) encoder's core for a view, LayerNorm'd across channels at each of its positions. */
+    float[] targetEncode(float[] y) {
+        float[] e = cin.fwd(T, y, S); relu(e);
+        for (int k = 1; k <= L; k++) { e = down[k].fwd(T, e, hs(k - 1)); relu(e); }
+        int n = hs(L) * hs(L);
+        for (int p = 0; p < n; p++) {
+            float mu = 0; for (int c = 0; c < C2; c++) mu += e[c * n + p]; mu /= C2;
+            float var = 0; for (int c = 0; c < C2; c++) { float d = e[c * n + p] - mu; var += d * d; } var /= C2;
+            float inv = (float) (1 / Math.sqrt(var + 1e-5));
+            for (int c = 0; c < C2; c++) e[c * n + p] = (e[c * n + p] - mu) * inv;
+        }
+        return e;
+    }
+    /** Latent loss of one moment with the current parameters (tests). */
+    float latentLossOf(float[] x, float[] a, float[] y) {
+        Pass p = new Pass(x, a); p.forward(); float[] tg = targetEncode(y); float s = 0;
+        for (int q = 0; q < tg.length; q++) { float e = p.z[q] - tg[q]; s += e * e; } return s / tg.length;
+    }
+    /** Pixel loss of one moment with the current parameters (tests). */
+    float pixelLossOf(float[] x, float[] a, float[] y) {
+        float[] o = predict(x, a); float s = 0; for (int q = 0; q < o.length; q++) { float e = o[q] - y[q]; s += e * e; } return s / o.length;
+    }
+    /** Gradient of one moment's losses (pixel + latentW·latent, with detach as set) into a fresh array (tests). */
+    float[] gradOf(float[] x, float[] a, float[] y) { float[] g = new float[P.length]; Pass p = new Pass(x, a); p.forward(); p.backward(y, g); return g; }
 
     private float[][] grads;
     /** Summed gradient of the batch loss into gOut (zeroed first) with the current parameters, without learning; returns the summed loss.
@@ -295,17 +351,19 @@ public final class Brain {
     public float train(float[][] xs, float[][] as, float[][] ys) {
         final int B = xs.length, T = Math.min(threads, B);
         if (grads == null || grads.length < T) grads = new float[T][P.length];
+        final float[] lats = new float[T];
         List<Future<Float>> fs = new ArrayList<>();
         for (int w = 0; w < T; w++) {
             final int wi = w;
             fs.add(pool.submit(() -> {
                 float[] g = grads[wi]; java.util.Arrays.fill(g, 0f); float l = 0;
-                for (int b = wi; b < B; b += T) { Pass p = new Pass(xs[b], as[b]); p.forward(); l += p.backward(ys[b], g); }
+                for (int b = wi; b < B; b += T) { Pass p = new Pass(xs[b], as[b]); p.forward(); l += p.backward(ys[b], g); lats[wi] += p.lat; }
                 return l;
             }));
         }
-        float loss = 0;
+        float loss = 0, lt = 0;
         try { for (Future<Float> f : fs) loss += f.get(); } catch (Exception e) { throw new RuntimeException(e); }
+        for (float x : lats) lt += x; lastLatent = lt / B;
         t++;
         final float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
         float c1b = 1 - (float) Math.pow(b1, t), c2b = 1 - (float) Math.pow(b2, t);
@@ -314,6 +372,7 @@ public final class Brain {
             m[k] = b1 * m[k] + (1 - b1) * gk; v[k] = b2 * v[k] + (1 - b2) * gk * gk;
             P[k] -= lr * (m[k] / c1b) / ((float) Math.sqrt(v[k] / c2b) + eps);
         }
+        if (latentW > 0) { float[] tt = this.T; for (int k = 0; k < encEnd; k++) tt[k] = ema * tt[k] + (1 - ema) * P[k]; }
         return loss / B;
     }
 
@@ -366,6 +425,7 @@ public final class Brain {
         for (int k = 0; k < P.length; k++) v1[k] = in.readFloat();
         if (!allFinite(p) || !allFinite(m1) || !allFinite(v1)) return false;
         t = t1; System.arraycopy(p, 0, P, 0, P.length); System.arraycopy(m1, 0, m, 0, P.length); System.arraycopy(v1, 0, v, 0, P.length);
+        if (T != null) System.arraycopy(P, 0, T, 0, encEnd);   // the slow encoder isn't saved: it restarts from the loaded one
         return true;
     }
     static boolean allFinite(float[] a) { for (float x : a) if (!Float.isFinite(x)) return false; return true; }

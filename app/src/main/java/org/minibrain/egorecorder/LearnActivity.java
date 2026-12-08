@@ -98,6 +98,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
     // ---- brains & training
     private volatile int resIdx = 0, widthIdx = 1;
     private volatile boolean blindOn = true, useGpu = true;
+    /** "Learning: hybrid": pixels plus JEPA-style latent prediction (Brain.setLatent); processor engine only */
+    private volatile boolean hybrid = false;
     private Brain motion, blind;
     private Thread trainer;
     private volatile boolean training = false, paused = false;
@@ -120,6 +122,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     // ================================================================== lifecycle
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        DebugReport.installCrashHandler(getFilesDir());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -189,6 +192,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         widthIdx = Math.min(Brain.WIDTHS.length - 1, getPreferences(MODE_PRIVATE).getInt("width", 1));
         blindOn = getPreferences(MODE_PRIVATE).getBoolean("blind", true);
         useGpu = getPreferences(MODE_PRIVATE).getBoolean("gpu", true);
+        hybrid = getPreferences(MODE_PRIVATE).getBoolean("hybrid", false);
         markSize();
     }
 
@@ -234,6 +238,14 @@ public class LearnActivity extends Activity implements SensorEventListener {
             getPreferences(MODE_PRIVATE).edit().putBoolean("blind", blindOn).apply(); stopBrains(true); startBrains(); });   // restart: with or without the twin, the fastest engine can differ
         r3.addView(gpuB, cell()); r3.addView(blindB, cell());
         box.addView(r3);
+        LinearLayout r3b = new LinearLayout(this);
+        Button hyB = Nav.pill(this, hybrid ? "Learning: hybrid" : "Learning: pixels", hybrid);
+        hyB.setOnClickListener(v -> { settings.dismiss(); hybrid = !hybrid; getPreferences(MODE_PRIVATE).edit().putBoolean("hybrid", hybrid).apply();
+            DebugReport.log("learning switched to " + (hybrid ? "hybrid" : "pixels")); stopBrains(true); startBrains(); });
+        r3b.addView(hyB, cell()); box.addView(r3b);
+        TextView hh = new TextView(this); hh.setTextColor(Nav.MUTED); hh.setTextSize(11); hh.setPadding(6, 4, 6, 8);
+        hh.setText("Hybrid: besides drawing the next view, the brain predicts how it will itself describe it (JEPA-style). In tests it recognised objects a bit better but predicted pixels a bit worse. Runs on the processor only, so it is slower. Same brain: use \"New brain\" for a clean comparison.");
+        box.addView(hh);
         TextView hint = new TextView(this); hint.setTextColor(Nav.MUTED); hint.setTextSize(11); hint.setPadding(6, 4, 6, 8);
         hint.setText("The blind twin learns without knowing how the phone moved, to show what motion adds. Turn it off to learn twice as fast.");
         box.addView(hint);
@@ -245,9 +257,57 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 .setPositiveButton("Erase", (d, x) -> { settings.dismiss(); resetBrain(); }).setNegativeButton("Cancel", null).show());
         r4.addView(speed, cell()); r4.addView(fresh, cell());
         box.addView(r4);
+        LinearLayout r5 = new LinearLayout(this);
+        Button dbg = Nav.pill(this, "Save debug report", false); dbg.setOnClickListener(v -> { settings.dismiss(); saveDebugReport(); });
+        r5.addView(dbg, cell()); box.addView(r5);
+        TextView dh = new TextView(this); dh.setTextColor(Nav.MUTED); dh.setTextSize(11); dh.setPadding(6, 4, 6, 8);
+        dh.setText("Saves a .zip to Downloads/EgoRecorder (settings, engine, learning curves, the last views, recent log, any crash, and the brain itself) that you can share for debugging. Nothing from the microphone is included.");
+        box.addView(dh);
         android.widget.ScrollView sv = new android.widget.ScrollView(this); sv.addView(box);
         settings = new android.app.AlertDialog.Builder(this).setView(sv).create();
         settings.show();
+    }
+    /** Builds a debug report (DebugReport) off the UI thread, saves it to Downloads/EgoRecorder and offers to share it. */
+    private void saveDebugReport() {
+        android.widget.Toast.makeText(this, "Saving debug report…", android.widget.Toast.LENGTH_SHORT).show();
+        final Snap s = snap; final Brain mo = motion, bl = blind;
+        new Thread(() -> {
+            try {
+                DebugReport r = new DebugReport("EgoRecorder");
+                String ver = "?"; try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) { }
+                r.put("version", ver)
+                 .put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + " (" + android.os.Build.DEVICE + "), Android " + android.os.Build.VERSION.RELEASE
+                         + " / SDK " + android.os.Build.VERSION.SDK_INT + ", " + String.join(" ", android.os.Build.SUPPORTED_ABIS))
+                 .put("screen", "Learn").put("detail", Brain.RES_NAMES[resIdx]).put("brain size", Brain.WIDTH_NAMES[widthIdx])
+                 .put("GPU setting", useGpu).put("blind twin", blindOn).put("learning", hybrid ? "hybrid (latent weight " + Brain.HYBRID_W + ")" : "pixels").put("paused", paused)
+                 .put("engine", s.engine).put("message", s.msg)
+                 .put("steps", s.steps).put("views/step", s.batch).put("steps/s", String.format(Locale.US, "%.2f", s.sps)).put("frames seen", s.frames)
+                 .put("error copy / blind / motion / turn", String.format(Locale.US, "%.6f / %.6f / %.6f / %.6f", s.eCopy, s.eBlind, s.eMotion, s.eTurn))
+                 .put("processor share", s.blindShare).put("turn calibration settled", s.calSettled).put("focal", focal)
+                 .put("long-term memory", memory == null ? "none" : "on");
+                r.curve("copy", s.hCopy).curve("blind", s.hBlind).curve("motion", s.hMotion);
+                r.view("now", s.now, s.S).view("imagined", s.imagined, s.S).view("surprise", s.surprise, s.S);
+                r.brain("motion", mo, 16L << 20).brain("blind", bl, 0).folder(getFilesDir());
+                final byte[] zip = r.toBytes(); final String name = DebugReport.fileName("EgoRecorder");
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+                cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+                cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/EgoRecorder");
+                final android.net.Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) throw new java.io.IOException("Downloads refused the file");
+                try (java.io.OutputStream o = getContentResolver().openOutputStream(uri)) { o.write(zip); }
+                DebugReport.log("debug report saved: " + name + " (" + zip.length / 1024 + " kB)");
+                runOnUiThread(() -> new android.app.AlertDialog.Builder(this).setTitle("Debug report saved")
+                        .setMessage("Downloads/EgoRecorder/" + name + " (" + Math.max(1, zip.length / 1024) + " kB)")
+                        .setPositiveButton("Share", (d, x) -> {
+                            Intent i = new Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(Intent.createChooser(i, "Send debug report"));
+                        }).setNegativeButton("Done", null).show());
+            } catch (Throwable e) {
+                DebugReport.log("debug report failed", e);
+                runOnUiThread(() -> android.widget.Toast.makeText(this, "Could not save the debug report: " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show());
+            }
+        }, "debug-report").start();
     }
     private LinearLayout.LayoutParams cell() { LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, -2, 1); l.setMargins(6, 6, 6, 6); return l; }
     private LinearLayout section(String title, String sub) {
@@ -321,7 +381,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 public void onDisconnected(CameraDevice d) { d.close(); camera = null; }
                 public void onError(CameraDevice d, int e) { d.close(); camera = null; }
             }, camHandler);
-        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); DebugReport.log("camera error", e); }
     }
 
     /** Focal length in units of the centre square's side (the brain's view), from the lens calibration or the lens and sensor sizes. */
@@ -367,7 +427,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 }
                 public void onConfigureFailed(CameraCaptureSession s) { setMsg("Camera session failed"); }
             }, camHandler);
-        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); }
+        } catch (Exception e) { setMsg("Camera error: " + e.getMessage()); DebugReport.log("camera error", e); }
     }
 
     /** Camera frame → upright, centre-square colour view (brightness S×S + two half-size colour planes, see Colour). */
@@ -438,6 +498,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         synchronized (frameLock) { MAXF = maxFrames(S); frames = new byte[MAXF][]; ahead = new byte[MAXF][]; fN = 0; }
         aheadDone = 0;
         motion = new Brain(resIdx, widthIdx, 1, threads); blind = new Brain(resIdx, widthIdx, 1, threads);
+        if (hybrid) { motion.setLatent(Brain.HYBRID_W, false); blind.setLatent(Brain.HYBRID_W, false); }   // both, so the twin comparison stays fair
         memory = loadMemory();
         calib = new EgoWarp.Calib(getPreferences(MODE_PRIVATE).getInt("signs", EgoWarp.DEFAULT_SIGNS));
         Snap sn = new Snap();
@@ -569,9 +630,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
         float cpuV = sp.getFloat("cpu_r" + resIdx + "_w" + widthIdx, 0), gpuV = sp.getFloat("gpu_r" + resIdx + "_w" + widthIdx, 0);
         // (with the twin off, the GPU and the processor learn together, see trainSteps, which beats either alone)
         boolean cpuFaster = blindOn && cpuV > 0 && gpuV > 0 && cpuV / 2 > 1.1f * gpuV;
-        if (useGpu && cpuFaster)
+        if (useGpu && hybrid) engine += " (hybrid learning runs on the processor only)";
+        else if (useGpu && cpuFaster)
             engine += String.format(Locale.US, " (faster than the GPU for this size: %.0f vs %.0f views/s)", cpuV / 2, gpuV);
-        if (useGpu && !cpuFaster) {
+        if (useGpu && !cpuFaster && !hybrid) {
             try {
                 String key = "kern_r" + resIdx + "_w" + widthIdx, pref = getPreferences(MODE_PRIVATE).getString(key, null);
                 int kind = -1;
@@ -605,8 +667,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 gpu = null; gm = gbl = null; B = Brain.batchFor(resIdx, widthIdx); mo.lr = Brain.lrFor(B);
                 String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 engine = (NativeConv.OK ? "native CPU" : "Java CPU") + " (GPU off: " + (m.length() > 40 ? m.substring(0, 40) + "…" : m) + ")";
+                DebugReport.log("GPU engine refused", e);
             }
         }
+        DebugReport.log("learning " + Brain.RES_NAMES[resIdx] + " " + Brain.WIDTH_NAMES[widthIdx] + " on: " + engine + ", batch " + B);
         try { trainLoopBody(B, gm, gbl, engine); }
         finally {
             if (gm != null) try { gm.syncAll(); } catch (Throwable ignored) { }
@@ -829,7 +893,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     ParallaxSeg.Result pr = pseg.update(oldTurned, cur, mo.S, focal, Rt);   // needs no trained brain
                     sn.moving = pr.at(pr.moving, mo.S); sn.regions = pr.at(pr.labels, mo.S);
                 }
-                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + (shared ? " · processor learns alongside: " + bc + " of " + (B + bc) + " views/step" : "") + gMo.note();
+                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + (shared ? " · processor learns alongside: " + bc + " of " + (B + bc) + " views/step" : "") + gMo.note() + (mo.latent() ? String.format(Locale.US, " · hybrid learning, latent error %.3f", mo.latentLoss()) : "");
                 sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = shared ? B + bc : B;
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
