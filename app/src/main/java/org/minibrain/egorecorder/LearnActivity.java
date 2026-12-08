@@ -2,17 +2,11 @@ package org.minibrain.egorecorder;
 
 import android.Manifest;
 import android.app.Activity;
-import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
-import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
-import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Rect;
-import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.Sensor;
@@ -36,7 +30,6 @@ import android.util.Size;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
-import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -69,7 +62,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     // ---- UI
     private TextureView preview;
-    private Dash dash;
+    private LearnDash dash;
     private Button pauseBtn;
 
     // ---- camera
@@ -103,13 +96,15 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private Thread trainer;
     private volatile boolean training = false, paused = false;
     private final Random rnd = new Random();
+    /** long-term memory: moments drawn evenly from everything seen, a share of every batch is replayed from it */
+    private volatile Reservoir memory;
     /** turn correction: focal length (in units of the view's side) and which way the gyroscope's axes map onto the image */
     private volatile float focal = 0.75f;
     private EgoWarp.Calib calib;
 
     // shared with the dashboard (written by the trainer thread)
     static final class Snap {
-        float[] now, imagined, surprise, filters; int[] moving; int S, C1;
+        float[] now, imagined, surprise, filters; int[] moving, regions; int S, C1;
         long steps; double sps; long frames; int batch = 1; int res, width; boolean blindOn = true;
         float[] hCopy = new float[0], hBlind = new float[0], hMotion = new float[0];
         double eCopy, eBlind, eMotion, eTurn, blindShare = 1; boolean calSettled; String engine = ""; String msg = "Point the camera around and move. Learning starts after a few seconds.";
@@ -143,7 +138,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         int w = getResources().getDisplayMetrics().widthPixels;
         root.addView(pv, new LinearLayout.LayoutParams(-1, (int) (w * 0.42f)));
 
-        dash = new Dash(this);
+        dash = new LearnDash(this, () -> snap);
         root.addView(dash, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(Nav.bar(this, 0), new LinearLayout.LayoutParams(-1, -2));
         setContentView(root);
@@ -389,6 +384,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         S = Brain.RES[resIdx];
         synchronized (frameLock) { MAXF = maxFrames(S); frames = new byte[MAXF][]; fN = 0; }
         motion = new Brain(resIdx, widthIdx, 1, threads); blind = new Brain(resIdx, widthIdx, 1, threads);
+        memory = loadMemory();
         calib = new EgoWarp.Calib(getPreferences(MODE_PRIVATE).getInt("signs", EgoWarp.DEFAULT_SIGNS));
         Snap sn = new Snap();
         long[] st = new long[1];
@@ -406,7 +402,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private void stopBrains(boolean save) {
         training = false;
         if (trainer != null) { try { trainer.join(15000); } catch (InterruptedException ignored) { } }
-        if (save && motion != null) { saveBrain(motion, "motion"); saveBrain(blind, "blind"); saveHistory(); }
+        if (save && motion != null) { saveBrain(motion, "motion"); saveBrain(blind, "blind"); saveHistory(); saveMemory(); }
         if (motion != null) { motion.shutdown(); blind.shutdown(); }
         motion = blind = null;
     }
@@ -422,7 +418,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     private void resetBrain() {
         stopBrains(false);
-        brainFile("motion").delete(); brainFile("blind").delete(); brainFile("history").delete();
+        brainFile("motion").delete(); brainFile("blind").delete(); brainFile("history").delete(); brainFile("memory").delete();
         startBrains();
     }
 
@@ -457,6 +453,18 @@ public class LearnActivity extends Activity implements SensorEventListener {
         } catch (Exception e) { return null; }
     }
 
+    private Reservoir loadMemory() {
+        Reservoir r = new Reservoir(Reservoir.capFor(maxFrames(S)), Colour.bytes(S), System.nanoTime());
+        File f = brainFile("memory");
+        if (f.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) { r.load(in); } catch (Exception ignored) { }
+        return r;
+    }
+    private void saveMemory() {
+        Reservoir r = memory; if (r == null) return;
+        try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(brainFile("memory"))))) { r.save(o); }
+        catch (Exception ignored) { }
+    }
+
     private void setMsg(String m) { Snap s = snap; s.msg = m; dash.postInvalidate(); }
 
     /** The learning loop: sample moments from the last minute, learn, and refresh the visuals. */
@@ -471,11 +479,11 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 String key = "kern_r" + resIdx + "_w" + widthIdx, pref = getPreferences(MODE_PRIVATE).getString(key, null);
                 int kind = -1;
                 if (pref != null) for (int k = 0; k < 3; k++) if (pref.equals(GpuBrain.KIND_NAMES[k])) kind = k;
-                if (kind < 0) { setMsg("Finding the fastest way to run this brain on the GPU…"); Bench bn = bench(mo, B); kind = bn.best; if (kind < 0) throw new IllegalStateException(bn.err[1]); }
+                if (kind < 0) { setMsg("Finding the fastest way to run this brain on the GPU…"); LearnGpuSetup.Bench bn = LearnGpuSetup.bench(mo, B); kind = bn.best; if (kind < 0) throw new IllegalStateException(bn.err[1]); }
                 String err = null;
                 // the chosen kernels first; if they don't match the CPU maths on this GPU, try the others
                 for (int k : new int[]{kind, GpuBrain.SIMPLE, GpuBrain.TEXTURE, GpuBrain.TILED}) {
-                    try { gpu = new AndroidGpu(); gm = new GpuBrain(mo, gpu, B, k); err = gpuSelfTest(mo, gm, B); }
+                    try { gpu = new AndroidGpu(); gm = new GpuBrain(mo, gpu, B, k); err = LearnGpuSetup.gpuSelfTest(mo, gm, B); }
                     catch (Throwable t) { err = t.getMessage(); }
                     if (err == null) { kind = k; break; }
                     if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
@@ -486,11 +494,11 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 // more views per step: the GPU's time is mostly the number of passes, not their size; keep the batch that
                 // learns the most views per second (measured once per brain size on this phone)
                 String bkey = "batch_r" + resIdx + "_w" + widthIdx; int nb = getPreferences(MODE_PRIVATE).getInt(bkey, 0);
-                if (nb == 0) { setMsg("Finding how many views per step suit this GPU…"); gm.gl.release(); gpu = null; gm = null; nb = chooseBatch(mo, kind); getPreferences(MODE_PRIVATE).edit().putInt(bkey, nb).apply(); }
+                if (nb == 0) { setMsg("Finding how many views per step suit this GPU…"); gm.gl.release(); gpu = null; gm = null; nb = LearnGpuSetup.chooseBatch(mo, kind); getPreferences(MODE_PRIVATE).edit().putInt(bkey, nb).apply(); }
                 if (nb != B || gm == null) {
                     if (gpu != null) gpu.release();
                     B = nb; gpu = new AndroidGpu(); gm = new GpuBrain(mo, gpu, B, kind);
-                    err = gpuSelfTest(mo, gm, B); if (err != null) throw new IllegalStateException(err);
+                    err = LearnGpuSetup.gpuSelfTest(mo, gm, B); if (err != null) throw new IllegalStateException(err);
                 }
                 mo.lr = Brain.lrFor(B);
                 // the blind twin learns on the processor at the same time as the GPU trains the main brain
@@ -507,66 +515,6 @@ public class LearnActivity extends Activity implements SensorEventListener {
             if (gm != null) try { gm.syncAll(); } catch (Throwable ignored) { }
             if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
         }
-    }
-
-    /** Times each batch size worth trying with the chosen kernels; keeps a bigger one only if it learns ≥15% more views/s. */
-    static int chooseBatch(Brain br, int kind) {
-        int[] opts = Brain.batchOptions(br.resIdx, br.widthIdx); int best = opts[0]; double bestV = 0; int t0 = br.t;
-        for (int B : opts) {
-            GpuApi g = null; double v = 0;
-            try {
-                g = new AndroidGpu(); GpuBrain gb = new GpuBrain(br, g, B, kind);
-                int n = br.K * br.S * br.S; float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
-                gb.train(xs, as, ys); g.finish();
-                long s0 = System.nanoTime(); int steps = 0;
-                while (steps < 2 || (steps < 20 && System.nanoTime() - s0 < 1_500_000_000L)) { gb.train(xs, as, ys); g.finish(); steps++; }
-                v = steps * B / ((System.nanoTime() - s0) / 1e9);
-            } catch (Throwable e) { v = 0; }
-            finally { if (g != null) try { g.release(); } catch (Throwable ignored) { } br.t = t0; }
-            if (bestV == 0 && B == opts[0]) bestV = v;
-            else if (v >= 1.15 * bestV) { best = B; bestV = v; }
-        }
-        return best;
-    }
-
-    /** Result of timing the three GPU kernel sets: views learned per second (0 = failed, with the reason). */
-    static final class Bench { double[] sps = new double[3]; String[] err = new String[3]; int best = -1; }
-
-    /** Times every GPU kernel set on this brain (on GPU copies; the brain itself is untouched). */
-    static Bench bench(Brain br, int B) {
-        Bench r = new Bench(); int t0 = br.t; double bestS = 0;
-        for (int k = 0; k < 3; k++) {
-            GpuApi g = null;
-            try {
-                g = new AndroidGpu(); GpuBrain gb = new GpuBrain(br, g, B, k);
-                int n = br.K * br.S * br.S; Random rr = new Random(1);
-                float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
-                for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = rr.nextFloat(); ys[b][q] = rr.nextFloat(); }
-                gb.train(xs, as, ys); g.finish();
-                long s0 = System.nanoTime(); int steps = 0;
-                while (steps < 2 || (steps < 20 && System.nanoTime() - s0 < 1_500_000_000L)) { gb.train(xs, as, ys); g.finish(); steps++; }
-                r.sps[k] = steps * B / ((System.nanoTime() - s0) / 1e9);
-                if (r.sps[k] > bestS) { bestS = r.sps[k]; r.best = k; }
-            } catch (Throwable e) { r.sps[k] = 0; r.err[k] = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage(); }
-            finally { if (g != null) try { g.release(); } catch (Throwable ignored) { } br.t = t0; }
-        }
-        if (r.best < 0 && r.err[1] == null) r.err[1] = "no kernel set ran";
-        return r;
-    }
-
-    /** Where one learning step's GPU time goes, kernel by kernel. */
-    static String profile(Brain br, int B, int kind) {
-        GpuApi g = null; int t0 = br.t;
-        try {
-            g = new AndroidGpu(); ProfGpu pg = new ProfGpu(g); GpuBrain gb = new GpuBrain(br, pg, B, kind);
-            int n = br.K * br.S * br.S; Random rr = new Random(1);
-            float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
-            for (int b = 0; b < B; b++) for (int q = 0; q < n; q++) { xs[b][q] = rr.nextFloat(); ys[b][q] = rr.nextFloat(); }
-            gb.train(xs, as, ys); pg.reset();
-            for (int s = 0; s < 3; s++) gb.train(xs, as, ys);
-            return pg.report(3, 8);
-        } catch (Throwable e) { return "profile failed: " + e.getMessage(); }
-        finally { if (g != null) try { g.release(); } catch (Throwable ignored) { } br.t = t0; }
     }
 
     /** Measures learning speed on this phone for several brain sizes, shows a table, and remembers the faster GPU kernels. */
@@ -588,7 +536,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
             for (String c : cfgs) {
                 int ri = Integer.parseInt(c.split(",")[0]), wi = Integer.parseInt(c.split(",")[1]), B = Brain.batchFor(ri, wi);
                 Brain br = new Brain(ri, wi, 1, Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors() - 1)));
-                Bench k = bench(br, B);
+                LearnGpuSetup.Bench k = LearnGpuSetup.bench(br, B);
                 // CPU: one batch, timed
                 int n = br.K * br.S * br.S; float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
                 long s0 = System.nanoTime(); br.train(xs, as, ys); double cpu = B / ((System.nanoTime() - s0) / 1e9);
@@ -596,7 +544,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 sb.append(String.format(Locale.US, "%-6s %-5s %4.0f · %4.0f · %4.0f · %4.0f%n", Brain.RES_NAMES[ri], Brain.WIDTH_NAMES[wi], k.sps[0], k.sps[1], k.sps[2], cpu));
                 for (int q = 0; q < 3; q++) if (k.err[q] != null && k.sps[q] == 0) {
                     String m = k.err[q]; sb.append("   ").append(GpuBrain.KIND_NAMES[q]).append(": ").append(m.length() > 60 ? m.substring(0, 60) + "…" : m).append('\n'); }
-                if (ri == ri0 && wi == wi0 && k.best >= 0) prof[0] = profile(br, B, k.best);
+                if (ri == ri0 && wi == wi0 && k.best >= 0) prof[0] = LearnGpuSetup.profile(br, B, k.best);
                 br.shutdown();
                 final String txt = sb.toString(); runOnUiThread(() -> out.setText(txt + "\nmeasuring…"));
             }
@@ -606,19 +554,6 @@ public class LearnActivity extends Activity implements SensorEventListener {
             runOnUiThread(() -> { out.setText(txt); out.setTextIsSelectable(true); dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(true);
                 dlg.setOnDismissListener(d -> startBrains()); });
         }, "speedtest").start();
-    }
-
-    /** Compares the GPU gradients with the verified CPU engine on a random batch; returns null if they agree. */
-    private static String gpuSelfTest(Brain b, GpuBrain g, int B) {
-        Random r = new Random(5); int n = b.K * b.S * b.S;
-        float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
-        for (int i = 0; i < B; i++) { for (int k = 0; k < n; k++) { xs[i][k] = r.nextFloat(); ys[i][k] = r.nextFloat(); } for (int k = 0; k < Brain.A; k++) as[i][k] = (float) r.nextGaussian() * 0.3f; }
-        float[] gc = new float[b.P.length];
-        for (int i = 0; i < B; i++) { Brain.Pass p = b.new Pass(xs[i], as[i]); p.forward(); p.backward(ys[i], gc); }
-        float[] gg = g.gradients(xs, as, ys);
-        double num = 0, den = 0; for (int k = 0; k < gc.length; k++) { double d = gc[k] - gg[k]; num += d * d; den += (double) gc[k] * gc[k]; }
-        double rel = Math.sqrt(num / Math.max(den, 1e-30));
-        return rel < 1e-3 ? null : String.format(Locale.US, "self-test mismatch %.1e", rel);
     }
 
     private void trainLoopBody(final int B, GpuBrain gm, GpuBrain unused, String engine) {
@@ -636,8 +571,11 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private void trainSteps(final int B, GpuBrain gm, String engine, Brain mo, Brain bl, Snap prev, double eC, double eB, double eM, long steps, long t0, long s0,
                             float[] hC, float[] hB, float[] hM, String msg, java.util.concurrent.ExecutorService blindExec) {
         long lastViz = 0, lastHist = 0; double eT = 0; boolean calSaved = false;
+        final ParallaxSeg pseg = new ParallaxSeg(6);   // outlines of things from motion parallax; a fresh one per run (detail change, New brain, resume)
         java.util.concurrent.Future<Float> blindPending = null;   // the blind twin's step on the processor, if still running
         long viewsM = 0, viewsB = 0;   // views each brain has learned from since this start
+        long offered;                  // frames up to here have been offered to long-term memory
+        synchronized (frameLock) { offered = fN - 1; }
         while (training) {
             long nowMs = SystemClock.elapsedRealtime();
             // ---- gather a batch of (view, movement, view 0.2 s later)
@@ -645,6 +583,29 @@ public class LearnActivity extends Activity implements SensorEventListener {
             float[][] xs = new float[B][], xw = new float[B][], as = new float[B][], ys = new float[B][], zs = new float[B][];
             int got = 0; long avail;
             synchronized (frameLock) { avail = fN; }
+            Reservoir mem = memory;
+            if (!paused && avail > K + 30 && mem != null) {
+                // every new moment is offered once to long-term memory
+                for (long i = Math.max(offered + 1, avail - MAXF + 2); i <= avail - 1 - K; i++) {
+                    byte[] xb, yb; long ti, tj;
+                    synchronized (frameLock) {
+                        xb = frames[(int) (i % MAXF)]; yb = frames[(int) ((i + K) % MAXF)];
+                        ti = frameT[(int) (i % MAXF)]; tj = frameT[(int) ((i + K) % MAXF)];
+                    }
+                    offered = i;
+                    if (xb == null || yb == null || tj - ti > 400_000_000L || tj <= ti) continue;
+                    float[] a = action(ti, tj);
+                    if (a != null) mem.offer(xb, a, yb);
+                }
+                // a share of the batch replayed from long-term memory, the rest from the last minute
+                for (int q = mem.share(B); got < q; ) {
+                    float[] a = new float[Brain.A]; byte[][] m = mem.sample(a);
+                    if (m == null) break;
+                    float[] x = toF(m[0]), y = toF(m[1]);
+                    xs[got] = x; ys[got] = y; as[got] = a; zs[got] = new float[Brain.A];
+                    xw[got] = EgoWarp.warp(x, mo.S, focal, a, calib.signs()); got++;
+                }
+            }
             if (!paused && avail > K + 30) {
                 for (int tries = 0; tries < B * 4 && got < B; tries++) {
                     long lo = Math.max(0, avail - MAXF + 2), hi = avail - 1 - K;
@@ -687,7 +648,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 lc /= B * xs[0].length; lt /= B * xs[0].length;
                 eT = eT == 0 ? lt : eT + 0.02 * (lt - eT);
                 // keep checking which way the gyroscope's axes map onto the image (a couple of moments per step: cheap)
-                for (int b = 0; b < Math.min(2, B); b++)
+                for (int b = B - 1; b >= Math.max(0, B - 2); b--)   // the newest moments (the first ones may be replayed from long-term memory)
                     if (calib.add(xs[b], as[b], ys[b], mo.S, focal) || (calib.settled() && !calSaved)) {
                         getPreferences(MODE_PRIVATE).edit().putInt("signs", calib.signs()).apply(); calSaved = calib.settled(); }
                 double al = steps - s0 < 30 && eC == 0 ? 0.3 : 0.02;
@@ -721,11 +682,13 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 }
                 if (curB != null) {
                     float[] cur = toF(curB), old = toF(oldB);
-                    float[] oldTurned = EgoWarp.warp(old, mo.S, focal, act0, calib.signs());
+                    float[] Rt = EgoWarp.rotation(act0, calib.signs());
+                    float[] oldTurned = EgoWarp.warp(old, mo.S, focal, Rt, null);
                     try { sn.imagined = gm != null ? gm.predict(oldTurned, act0) : mo.predict(oldTurned, act0); } catch (RuntimeException e) { return; }
                     sn.now = cur;
                     sn.surprise = Colour.surprise(sn.imagined, cur, mo.S);
-                    if (steps > 300) sn.moving = Seg.surpriseMask(sn.surprise, mo.S, 3f);
+                    ParallaxSeg.Result pr = pseg.update(oldTurned, cur, mo.S, focal, Rt);   // needs no trained brain
+                    sn.moving = pr.at(pr.moving, mo.S); sn.regions = pr.at(pr.labels, mo.S);
                 }
                 sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine;
                 sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = B;
@@ -741,115 +704,4 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private static float[] append(float[] a, float v) {
         if (a.length >= 600) { float[] b = new float[300]; for (int k = 0; k < 300; k++) b[k] = a[2 * k + 1]; a = b; }   // keep it light: thin out old points
         float[] b = Arrays.copyOf(a, a.length + 1); b[a.length] = v; return b;
-    }
-
-    // ================================================================== dashboard
-    final class Dash extends View {
-        final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG), px = new Paint();
-        final float d = getResources().getDisplayMetrics().density;
-        Dash(Context c) { super(c); px.setFilterBitmap(false); }
-
-        Bitmap img(float[] v, int s, boolean heat) {
-            int[] c = new int[s * s];
-            for (int k = 0; k < s * s; k++) {
-                float x = Math.max(0, Math.min(1, v[k]));
-                if (heat) { x = Math.min(1, x * 3); c[k] = Color.rgb((int) (255 * Math.min(1, x * 2)), (int) (255 * Math.max(0, x * 2 - 1)), (int) (90 * (1 - x))); }
-                else c[k] = Colour.argb(v, s, k);
-            }
-            return Bitmap.createBitmap(c, s, s, Bitmap.Config.ARGB_8888);
-        }
-
-        void label(Canvas cv, String s, float x, float y, int col, float size, boolean bold) {
-            p.setColor(col); p.setTextSize(size * d); p.setFakeBoldText(bold); p.setStyle(Paint.Style.FILL); cv.drawText(s, x, y, p);
-        }
-
-        @Override protected void onDraw(Canvas cv) {
-            Snap s = snap;
-            float W = getWidth(), H = getHeight(), m = 12 * d;
-            cv.drawColor(0xFF0B110E);
-            // --- row of three views
-            float gap = 8 * d, tw = (W - 2 * m - 2 * gap) / 3f, y0 = 22 * d;
-            String[] names = {"Sees now (pink: moving)", "Imagined 0.2 s ago", "Surprise"};
-            for (int i = 0; i < 3; i++) {
-                float x = m + i * (tw + gap);
-                label(cv, names[i], x, y0 - 6 * d, 0xFFB9CDC0, 12, false);
-                RectF r = new RectF(x, y0, x + tw, y0 + tw);
-                p.setColor(0xFF000000); cv.drawRect(r, p);
-                float[] v = i == 0 ? s.now : i == 1 ? s.imagined : s.surprise;
-                if (v != null && s.S > 0 && v.length >= s.S * s.S) cv.drawBitmap(img(v, s.S, i == 2), null, r, px);
-                if (i == 0 && s.moving != null && s.moving.length == s.S * s.S) {
-                    float cs = tw / s.S; p.setColor(0xFFFF4FA3);
-                    for (int yy = 0; yy < s.S; yy++) for (int xx = 0; xx < s.S; xx++) {
-                        int q = yy * s.S + xx; if (s.moving[q] == 0) continue;
-                        boolean edge = xx == 0 || yy == 0 || xx == s.S - 1 || yy == s.S - 1 || s.moving[q - 1] == 0 || s.moving[q + 1] == 0 || s.moving[q - s.S] == 0 || s.moving[q + s.S] == 0;
-                        if (edge) cv.drawRect(x + xx * cs, y0 + yy * cs, x + (xx + 1) * cs, y0 + (yy + 1) * cs, p);
-                    }
-                }
-            }
-            float y = y0 + tw + 20 * d;
-            // --- learning curves
-            float ch = Math.max(90 * d, H - y - 150 * d);
-            label(cv, "Prediction error (lower is better)", m, y, 0xFFEAF4EE, 13, true);
-            y += 8 * d;
-            RectF cr = new RectF(m, y, W - m, y + ch);
-            p.setColor(0xFF121B17); cv.drawRect(cr, p);
-            float[][] hs = {s.hCopy, s.hBlind, s.hMotion};
-            int[] cols = {0xFFFFC34D, 0xFF9FB1A6, 0xFF3BE37F};
-            float mx = 1e-6f, mn = 1e9f;
-            for (float[] h : hs) for (float v : h) { mx = Math.max(mx, v); mn = Math.min(mn, v); }
-            if (mn > mx) mn = 0;
-            float lmx = (float) Math.log10(mx * 1.2), lmn = (float) Math.log10(Math.max(1e-5f, mn * 0.8));
-            if (lmx - lmn < 0.3f) lmn = lmx - 0.3f;
-            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(2.5f * d);
-            for (int a = 0; a < 3; a++) {
-                float[] h = hs[a]; if (h.length < 2) continue;
-                Path path = new Path();
-                for (int k = 0; k < h.length; k++) {
-                    float px1 = cr.left + k * cr.width() / (h.length - 1);
-                    float py1 = cr.bottom - (float) ((Math.log10(Math.max(1e-6, h[k])) - lmn) / (lmx - lmn)) * cr.height();
-                    if (k == 0) path.moveTo(px1, py1); else path.lineTo(px1, py1);
-                }
-                p.setColor(cols[a]); cv.drawPath(path, p);
-            }
-            p.setStyle(Paint.Style.FILL);
-            if (s.msg != null) label(cv, s.msg.length() > 60 ? s.msg.substring(0, 58) + "…" : s.msg, cr.left + 8 * d, cr.top + 20 * d, 0xFFCFE3D6, 12, false);
-            y = cr.bottom + 18 * d;
-            String[] ln = {String.format(Locale.US, "copy last view %.4f", s.eCopy), String.format(Locale.US, "blind %.4f", s.eBlind), String.format(Locale.US, "knows its motion %.4f", s.eMotion)};
-            float lx = m;
-            for (int a = 0; a < 3; a++) { p.setColor(cols[a]); cv.drawRect(lx, y - 9 * d, lx + 10 * d, y + 1 * d, p); label(cv, ln[a], lx + 14 * d, y, 0xFFB9CDC0, 11, false); lx += (W - 2 * m) / 3f; }
-            y += 22 * d;
-            // --- headline + stats
-            String head = !s.blindOn ? "Blind comparison off: learning at full speed"
-                    : s.eBlind > 0 && s.steps > 50
-                    ? String.format(Locale.US, "Knowing its own movement cuts its error by %.0f%%", 100 * (1 - s.eMotion / s.eBlind))
-                      + (s.blindShare < 0.9 ? String.format(Locale.US, " (blind twin saw %.0f%% as many views)", 100 * s.blindShare) : "")
-                    : "Learning to predict the next view…";
-            label(cv, head, m, y, 0xFFFFFFFF, 14, true);
-            y += 20 * d;
-            label(cv, String.format(Locale.US, "%s · %s brain · %,d steps · %.1f steps/s (%.0f views/s)", Brain.RES_NAMES[s.res], Brain.WIDTH_NAMES[s.width], s.steps, s.sps, s.sps * s.batch), m, y, 0xFF9FB1A6, 11, false);
-            y += 14 * d;
-            label(cv, "Engine: " + s.engine, m, y, 0xFF9FB1A6, 11, false);
-            y += 14 * d;
-            label(cv, s.eTurn > 0 && s.eCopy > 0
-                    ? String.format(Locale.US, "Turn correction%s: undoing the phone's turn alone cuts the copy error by %.0f%%", s.calSettled ? " ✓" : " (calibrating, keep turning)", 100 * (1 - s.eTurn / s.eCopy))
-                    : "Turn correction: waiting for movement", m, y, 0xFF9FB1A6, 11, false);
-            y += 14 * d;
-            // --- first-layer filters
-            if (s.filters != null && y + 40 * d < H) {
-                label(cv, "Its first visual filters (edge and contrast detectors)", m, y + 4 * d, 0xFF9FB1A6, 11, false);
-                y += 10 * d;
-                int nf = s.C1, per = Math.min(nf, 16); float fs = Math.min(36 * d, (W - 2 * m) / per - 4 * d);
-                for (int f = 0; f < nf; f++) {
-                    if (y + (f / per + 1) * (fs + 4 * d) > H) break;
-                    float mxa = 1e-6f; for (int k = 0; k < 9; k++) mxa = Math.max(mxa, Math.abs(s.filters[f * 9 + k]));
-                    for (int k = 0; k < 9; k++) {
-                        float v = s.filters[f * 9 + k] / mxa;
-                        p.setColor(v > 0 ? Color.rgb((int) (59 + 196 * v), (int) (227 * v + 20), (int) (127 * v + 20)) : Color.rgb((int) (-255 * v), (int) (-79 * v), (int) (-163 * v)));
-                        float fx = m + (f % per) * (fs + 4 * d) + (k % 3) * fs / 3, fy = y + (f / per) * (fs + 4 * d) + (k / 3) * fs / 3;
-                        cv.drawRect(fx, fy, fx + fs / 3 + 0.5f, fy + fs / 3 + 0.5f, p);
-                    }
-                }
-            }
-        }
-    }
-}
+    }}

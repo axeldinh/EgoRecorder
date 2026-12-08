@@ -16,7 +16,7 @@ dependencies {
 
 sourceSets.main.java {
     srcDirs = ['src/main/java', '../app/src/main/java']
-    exclude '**/*Activity.java', '**/AndroidGpu.java', '**/Nav.java'   // Android-only screens
+    exclude '**/*Activity.java', '**/AndroidGpu.java', '**/Nav.java', '**/LearnDash.java', '**/LearnGpuSetup.java'   // Android-only screens
 }
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
 

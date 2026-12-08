@@ -14,14 +14,18 @@ public final class Seg {
         float med = sorted[n / 2], p90 = sorted[(int) (n * 0.9)];
         float thr = Math.max(k * med, med + 1.5f * (p90 - med)) + 1e-3f;
         int[] m = new int[n]; for (int i = 0; i < n; i++) m[i] = sm[i] > thr ? 1 : 0;
-        // drop specks smaller than 4 pixels
-        int[] lab = new int[n]; int L = 0;
+        return dropSpecks(m, S, 4);
+    }
+
+    /** Removes connected blobs (4-neighbour) of 1s smaller than minSize pixels from a 0/1 mask, in place; returns it. */
+    public static int[] dropSpecks(int[] m, int S, int minSize) {
+        int n = S * S; int[] lab = new int[n]; int L = 0; int[] st = new int[n], members = new int[n];
         for (int i = 0; i < n; i++) if (m[i] == 1 && lab[i] == 0) {
-            L++; int[] st = new int[n]; int sp = 0, cnt = 0; st[sp++] = i; lab[i] = L; int[] members = new int[n];
+            L++; int sp = 0, cnt = 0; st[sp++] = i; lab[i] = L;
             while (sp > 0) { int q = st[--sp]; members[cnt++] = q; int y = q / S, x = q % S;
                 int[] nb = {y > 0 ? q - S : -1, y < S - 1 ? q + S : -1, x > 0 ? q - 1 : -1, x < S - 1 ? q + 1 : -1};
                 for (int r : nb) if (r >= 0 && m[r] == 1 && lab[r] == 0) { lab[r] = L; st[sp++] = r; } }
-            if (cnt < 4) for (int c = 0; c < cnt; c++) m[members[c]] = 0;
+            if (cnt < minSize) for (int c = 0; c < cnt; c++) m[members[c]] = 0;
         }
         return m;
     }

@@ -317,5 +317,22 @@ public final class WorldBrain {
         for (int k = 0; k < P.length; k++) v[k] = in.readFloat();
         return true;
     }
+    /**
+     * Starts this encoder from a Learn brain's (same detail and layer widths): its first layer's brightness filters and its
+     * downsampling layers are copied, so a new Objects brain begins with the edges and textures Learn already found.
+     * Returns false (nothing changed) if the shapes differ.
+     */
+    public boolean initFrom(Brain b) {
+        if (b.S != S || b.C1 != C1 || b.C2 != C2 || b.L != L) return false;
+        for (int o = 0; o < C1; o++) {
+            System.arraycopy(b.P, b.cin.off + o * b.K * 9, P, cin.off + o * 9, 9);
+            float bias = b.P[b.cin.bOff + o];   // a grey view has neutral (0.5) colour planes: fold them into the bias
+            for (int k = 9; k < b.K * 9; k++) bias += 0.5f * b.P[b.cin.off + o * b.K * 9 + k];
+            P[cin.bOff + o] = bias;
+        }
+        for (int k = 1; k <= L; k++) System.arraycopy(b.P, b.down[k].off, P, down[k].off, down[k].size());
+        return true;
+    }
+
     public void shutdown() { pool.shutdownNow(); }
 }
