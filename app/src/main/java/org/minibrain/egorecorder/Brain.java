@@ -14,6 +14,7 @@ import java.util.concurrent.Future;
  * A small convolutional "visual cortex" that learns to predict what the camera will see a moment later,
  * from the current view and how the phone moved (action). Pure Java, no Android dependencies.
  *
+ * Sees in colour: K channels (brightness + two colour differences, see {@link Colour}); predicts all of them.
  * U-shaped network whose depth grows with resolution so that its core is always 8×8
  * (32 px → 2 levels, 64 px → 3, 128 px → 4):
  *   x → conv C1 → relu = enc0
@@ -33,7 +34,7 @@ public final class Brain {
     /** Number of learnable numbers in a brain of this size (same layout as the constructor). */
     public static long paramsFor(int resIdx, int widthIdx) {
         int S = RES[resIdx], c1 = WIDTHS[widthIdx][0], c2 = WIDTHS[widthIdx][1], L = 0; for (int s = S; s > 8; s /= 2) L++;
-        long n = conv(1, c1) + 2 * conv(c2, c2) + conv(c1, 1) + 2L * (c2 * A + c2);
+        long n = conv(Colour.K, c1) + 2 * conv(c2, c2) + conv(c1, Colour.K) + 2L * (c2 * A + c2);
         for (int k = 1; k <= L; k++) n += conv(k == 1 ? c1 : c2, c2) + conv(c2, k == 1 ? c1 : c2);
         return n;
     }
@@ -43,11 +44,11 @@ public final class Brain {
     public static int batchFor(int resIdx, int widthIdx) {
         int S = RES[resIdx]; long per = 0; int c1 = WIDTHS[widthIdx][0], c2 = WIDTHS[widthIdx][1];
         for (int s = S, k = 0; s >= 8; s /= 2, k++) per += (long) (k == 0 ? c1 : c2) * s * s * (k == 0 ? 4 : 6);   // enc, dec, grads, upsampled copies
-        per *= 4; per += (long) S * S * 4 * 5;
+        per *= 4; per += (long) Colour.K * S * S * 4 * 5;
         return (int) Math.max(2, Math.min(12, 256L * 1024 * 1024 / per));
     }
 
-    public final int S, C1, C2, L, resIdx, widthIdx;
+    public final int S, C1, C2, L, K, resIdx, widthIdx;
     final float[] P, m, v;
     int t = 0;
     float lr = 1e-3f;
@@ -58,18 +59,20 @@ public final class Brain {
     final ExecutorService pool;
     final int threads;
 
-    public Brain(int resIdx, int widthIdx, long seed, int threads) {
-        this.resIdx = resIdx; this.widthIdx = widthIdx;
+    public Brain(int resIdx, int widthIdx, long seed, int threads) { this(resIdx, widthIdx, seed, threads, Colour.K); }
+    /** channels = 1: the older grey brains (only to read their saved files) */
+    Brain(int resIdx, int widthIdx, long seed, int threads, int channels) {
+        this.resIdx = resIdx; this.widthIdx = widthIdx; this.K = channels;
         S = RES[resIdx]; C1 = WIDTHS[widthIdx][0]; C2 = WIDTHS[widthIdx][1];
         int l = 0; for (int s = S; s > 8; s /= 2) l++; L = l;
         int off = 0;
-        cin = new Conv(1, C1, 1, off); off += cin.size();
+        cin = new Conv(K, C1, 1, off); off += cin.size();
         down = new Conv[L + 1]; up = new Conv[L + 1];
         for (int k = 1; k <= L; k++) { down[k] = new Conv(k == 1 ? C1 : C2, C2, 2, off); off += down[k].size(); }
         cb1 = new Conv(C2, C2, 1, off); off += cb1.size();
         cb2 = new Conv(C2, C2, 1, off); off += cb2.size();
         for (int k = L; k >= 1; k--) { up[k] = new Conv(C2, k == 1 ? C1 : C2, 1, off); off += up[k].size(); }
-        cout = new Conv(C1, 1, 1, off); off += cout.size();
+        cout = new Conv(C1, K, 1, off); off += cout.size();
         offG = off; off += C2 * A; offGb = off; off += C2; offB = off; off += C2 * A; offBb = off; off += C2;
         P = new float[off]; m = new float[off]; v = new float[off];
         Random r = new Random(seed);
@@ -220,7 +223,7 @@ public final class Brain {
             return out;
         }
         float backward(float[] y, float[] g) {
-            int n = S * S; float[] dOut = new float[n]; float loss = 0;
+            int n = out.length; float[] dOut = new float[n]; float loss = 0;
             for (int k = 0; k < n; k++) { float e = out[k] - y[k]; loss += e * e; dOut[k] = 2 * e / n; }
             float[][] dEnc = new float[L + 1][];
             float[] dDec = cout.bwd(P, g, dec[0], S, dOut);
@@ -297,23 +300,52 @@ public final class Brain {
         return f;
     }
 
-    /** First-layer filters (C1 × 3×3), for display. */
-    public float[] firstFilters() { float[] f = new float[C1 * 9]; System.arraycopy(P, cin.off, f, 0, f.length); return f; }
+    /** First-layer filters on brightness (C1 × 3×3), for display. */
+    public float[] firstFilters() { return brightnessFilters(P, cin.off, C1, K); }
+    static float[] brightnessFilters(float[] P, int off, int C1, int K) {
+        float[] f = new float[C1 * 9]; for (int o = 0; o < C1; o++) System.arraycopy(P, off + o * K * 9, f, o * 9, 9); return f;
+    }
     public int steps() { return t; }
 
+    static final int MAGIC_GREY = 0xB7A3, MAGIC_COLOUR = 0xB7C3;
     public void save(DataOutputStream o) throws IOException {
-        o.writeInt(0xB7A3); o.writeInt(resIdx); o.writeInt(widthIdx); o.writeInt(P.length); o.writeInt(t);
+        o.writeInt(K == 1 ? MAGIC_GREY : MAGIC_COLOUR); o.writeInt(resIdx); o.writeInt(widthIdx); o.writeInt(P.length); o.writeInt(t);
         for (float p : P) o.writeFloat(p);
         for (float p : m) o.writeFloat(p);
         for (float p : v) o.writeFloat(p);
     }
+    /** Loads a saved brain. A grey brain from before colour vision is carried over: it keeps seeing brightness as before,
+     *  and starts with no use of colour (those connections at zero) and no colour prediction of its own. */
     public boolean load(DataInputStream in) throws IOException {
-        if (in.readInt() != 0xB7A3 || in.readInt() != resIdx || in.readInt() != widthIdx || in.readInt() != P.length) return false;
+        int magic = in.readInt();
+        if (magic == MAGIC_GREY && K != 1) {
+            Brain g = new Brain(resIdx, widthIdx, 1, 1, 1);
+            try { if (in.readInt() != resIdx || in.readInt() != widthIdx || in.readInt() != g.P.length) return false; g.readBody(in); migrate(g); return true; }
+            finally { g.shutdown(); }
+        }
+        if (magic != (K == 1 ? MAGIC_GREY : MAGIC_COLOUR) || in.readInt() != resIdx || in.readInt() != widthIdx || in.readInt() != P.length) return false;
+        readBody(in);
+        return true;
+    }
+    private void readBody(DataInputStream in) throws IOException {
         t = in.readInt();
         for (int k = 0; k < P.length; k++) P[k] = in.readFloat();
         for (int k = 0; k < P.length; k++) m[k] = in.readFloat();
         for (int k = 0; k < P.length; k++) v[k] = in.readFloat();
-        return true;
+    }
+    /** copy a grey brain's knowledge into this colour brain (same sizes): brightness in, brightness out; colour starts at zero */
+    void migrate(Brain g) {
+        java.util.Arrays.fill(m, 0); java.util.Arrays.fill(v, 0); t = g.t;
+        List<Conv> a = convs(), b = g.convs();
+        for (int q = 0; q < a.size(); q++) {
+            Conv c = a.get(q), o = b.get(q);
+            for (int co = 0; co < c.co; co++) {
+                P[c.bOff + co] = co < o.co ? g.P[o.bOff + co] : 0;
+                for (int ci = 0; ci < c.ci; ci++) for (int k = 0; k < 9; k++)
+                    P[c.off + (co * c.ci + ci) * 9 + k] = co < o.co && ci < o.ci ? g.P[o.off + (co * o.ci + ci) * 9 + k] : 0;
+            }
+        }
+        System.arraycopy(g.P, g.offG, P, offG, offBb + C2 - offG);   // movement modulation (FiLM): same layout
     }
     public void shutdown() { pool.shutdownNow(); }
 }

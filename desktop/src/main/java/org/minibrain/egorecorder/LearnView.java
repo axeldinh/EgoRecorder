@@ -124,7 +124,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
     }
 
     @Override public void onFrame(Webcam c, long t) {
-        int s = S; byte[] f = Webcam.greySquare(c.latest(), s);
+        int s = S; byte[] f = Webcam.colourSquare(c.latest(), s);
         if (f == null) return;
         synchronized (frameLock) { if (s != S) return; int k = (int) (fN % MAXF); frames[k] = f; frameT[k] = t; fN++; }
     }
@@ -185,7 +185,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
     }
 
     static String selfTest(Brain b, Trainer g, int B) {
-        Random r = new Random(5); int n = b.S * b.S;
+        Random r = new Random(5); int n = b.K * b.S * b.S;
         float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
         for (int i = 0; i < B; i++) for (int k = 0; k < n; k++) { xs[i][k] = r.nextFloat(); ys[i][k] = r.nextFloat(); }
         float[] gc = new float[b.P.length];
@@ -215,9 +215,9 @@ final class LearnView extends JPanel implements Webcam.Listener {
             if (dreamRequest) {
                 dreamRequest = false;
                 byte[] last; synchronized (frameLock) { last = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; }
-                if (last != null && last.length == br.S * br.S) {
+                if (last != null && last.length == Colour.bytes(br.S)) {
                     if (gb != null) gb.syncParams();
-                    dream = new float[26][]; dream[0] = Ui.toF(last);
+                    dream = new float[26][]; dream[0] = Colour.toF(last, br.S);
                     for (int k = 1; k < dream.length; k++) { float[] x = br.predict(dream[k - 1], zero); for (int q = 0; q < x.length; q++) x[q] = Math.max(0, Math.min(1, x[q])); dream[k] = x; }
                     dreamStart = System.currentTimeMillis();
                 }
@@ -229,8 +229,8 @@ final class LearnView extends JPanel implements Webcam.Listener {
                     long lo = Math.max(0, avail - MAXF + 2), hi = avail - 2; if (hi <= lo) break;
                     long i = lo + (long) (rnd.nextDouble() * (hi - lo)), j; byte[] xb, yb;
                     synchronized (frameLock) { j = partner(i, avail); if (j < 0) continue; xb = frames[(int) (i % MAXF)]; yb = frames[(int) (j % MAXF)]; }
-                    if (xb == null || yb == null || xb.length != br.S * br.S || yb.length != xb.length) continue;
-                    xs[got] = Ui.toF(xb); ys[got] = Ui.toF(yb); as[got] = zero; got++;
+                    if (xb == null || yb == null || xb.length != Colour.bytes(br.S) || yb.length != xb.length) continue;
+                    xs[got] = Colour.toF(xb, br.S); ys[got] = Colour.toF(yb, br.S); as[got] = zero; got++;
                 }
                 if (got == B) {
                     float lb;
@@ -253,10 +253,10 @@ final class LearnView extends JPanel implements Webcam.Listener {
                         for (long i = j - 1; i >= Math.max(0, j - 40); i--) { long d = Math.abs(frameT[(int) (i % MAXF)] - ti); if (d < bd) { bd = d; bi = i; } }
                         if (bi >= 0 && bd < 60_000_000L) { cur = frames[(int) (j % MAXF)]; old = frames[(int) (bi % MAXF)]; } }
                 }
-                if (cur != null && old != null && cur.length == br.S * br.S && old.length == cur.length) {
-                    float[] c = Ui.toF(cur), o = Ui.toF(old);
+                if (cur != null && old != null && cur.length == Colour.bytes(br.S) && old.length == cur.length) {
+                    float[] c = Colour.toF(cur, br.S), o = Colour.toF(old, br.S);
                     try { sn.imagined = gb != null ? gb.predict(o, zero) : br.predict(o, zero); } catch (RuntimeException e) { return; }
-                    sn.now = c; sn.surprise = new float[c.length]; for (int k = 0; k < c.length; k++) sn.surprise[k] = Math.abs(sn.imagined[k] - c[k]);
+                    sn.now = c; sn.surprise = Colour.surprise(sn.imagined, c, br.S);
                 }
                 try { sn.filters = gb != null ? gb.firstFilters() : br.firstFilters(); } catch (RuntimeException e) { return; }
                 sn.S = br.S; sn.C1 = br.C1; sn.res = resIdx; sn.width = widthIdx; sn.batch = B; sn.engine = engine; sn.steps = steps;
@@ -315,7 +315,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
             int x0 = m + camW + 2 * m, rw = W - x0 - m, gap = 10, tw = Math.max(40, Math.min((rw - 2 * gap) / 3, (H - 300) / 1)), y = m + 18;
             String[] names = {"Sees now", "Imagined 0.2 s ago", "Surprise"};
             float[][] vs = {s.now, s.imagined, s.surprise};
-            for (int i = 0; i < 3; i++) view(g, vs[i] != null && s.S > 0 && vs[i].length == s.S * s.S ? Ui.img(vs[i], s.S, i == 2) : null, x0 + i * (tw + gap), y, tw, names[i]);
+            for (int i = 0; i < 3; i++) view(g, vs[i] != null && s.S > 0 && vs[i].length >= s.S * s.S ? Ui.img(vs[i], s.S, i == 2) : null, x0 + i * (tw + gap), y, tw, names[i]);
             y += tw + 30;
             int ch = Math.max(80, H - y - 150);
             text(g, "Prediction error (lower is better)", x0, y, Ui.TEXT, 13, true); y += 8;

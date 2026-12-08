@@ -35,8 +35,9 @@ final class GpuBrain implements Trainer {
         int n = br.P.length, S = br.S, L = br.L, C2 = br.C2;
         bP = gl.buffer(n); bG = gl.buffer(n); bM = gl.buffer(n); bV = gl.buffer(n);
         gl.write(bP, br.P, n); gl.write(bM, br.m, n); gl.write(bV, br.v, n);
-        bX = gl.buffer(B * S * S); bY = gl.buffer(B * S * S); bA = gl.buffer(B * Brain.A);
-        bOut = gl.buffer(B * S * S); bDOut = gl.buffer(B * S * S); bLoss = gl.buffer(B);
+        int nv = br.K * S * S;   // one view: K colour planes
+        bX = gl.buffer(B * nv); bY = gl.buffer(B * nv); bA = gl.buffer(B * Brain.A);
+        bOut = gl.buffer(B * nv); bDOut = gl.buffer(B * nv); bLoss = gl.buffer(B);
         bEnc = new int[L + 1]; bDec = new int[L + 1]; bUps = new int[L + 1]; bDEnc = new int[L + 1]; bDDec = new int[L + 1]; bDU = new int[L + 1];
         for (int k = 0; k <= L; k++) {
             int h = br.hs(k), c = k == 0 ? br.C1 : C2, sz = B * c * h * h;
@@ -118,12 +119,12 @@ final class GpuBrain implements Trainer {
             conv(br.up[k], bUps[k], br.hs(k - 1), bDec[k - 1], Bc);
             add(bDec[k - 1], bEnc[k - 1], size(k - 1, Bc)); relu(bDec[k - 1], size(k - 1, Bc));
         }
-        conv(br.cout, bDec[0], S, bOut, Bc); add(bOut, bX, Bc * S * S);
+        conv(br.cout, bDec[0], S, bOut, Bc); add(bOut, bX, Bc * br.K * S * S);
     }
 
     /** One learning step on the GPU (same maths as Brain.train). Returns the most recent measured loss (refreshed every few steps). */
     public float train(float[][] xs, float[][] as, float[][] ys) {
-        final int S = br.S, L = br.L, C2 = br.C2, n = S * S;
+        final int S = br.S, L = br.L, C2 = br.C2, n = br.K * S * S;
         float[] x = new float[B * n], y = new float[B * n], a = new float[B * Brain.A];
         for (int b = 0; b < B; b++) { System.arraycopy(xs[b], 0, x, b * n, n); System.arraycopy(ys[b], 0, y, b * n, n); System.arraycopy(as[b], 0, a, b * Brain.A, Brain.A); }
         gl.write(bX, x, x.length); gl.write(bY, y, y.length); gl.write(bA, a, a.length);
@@ -166,14 +167,14 @@ final class GpuBrain implements Trainer {
 
     /** the brain's prediction for one view + movement, computed on the GPU with the current parameters */
     public float[] predict(float[] x, float[] a) {
-        int n = br.S * br.S;
+        int n = br.K * br.S * br.S;
         gl.write(bX, x, n); gl.write(bA, a, Brain.A);
         forward(1);
         float[] out = new float[n]; gl.read(bOut, out, n); return out;
     }
 
     /** first-layer filters (the first C1·9 parameters), read from the GPU */
-    public float[] firstFilters() { float[] f = new float[br.C1 * 9]; gl.read(bP, f, f.length); return f; }
+    public float[] firstFilters() { float[] f = new float[br.C1 * br.K * 9]; gl.read(bP, f, f.length); return Brain.brightnessFilters(f, 0, br.C1, br.K); }
 
     /** gradient of the summed batch loss (for verification), without changing the brain */
     public float[] gradients(float[][] xs, float[][] as, float[][] ys) {

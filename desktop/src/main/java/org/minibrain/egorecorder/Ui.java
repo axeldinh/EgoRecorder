@@ -38,12 +38,13 @@ final class Ui {
         g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
     }
 
-    /** grey image from values in [0,1]; heat = black→red→yellow colouring for error maps */
+    /** image from a view in [0,1] (grey, or colour planes); heat = black→red→yellow colouring for error maps */
     static BufferedImage img(float[] v, int s, boolean heat) {
         BufferedImage im = new BufferedImage(s, s, BufferedImage.TYPE_INT_RGB);
         for (int k = 0; k < s * s; k++) {
             float x = Math.max(0, Math.min(1, v[k])); int rgb;
             if (heat) { x = Math.min(1, x * 3); rgb = ((int) (255 * Math.min(1, x * 2)) << 16) | ((int) (255 * Math.max(0, x * 2 - 1)) << 8) | (int) (90 * (1 - x)); }
+            else if (v.length >= Colour.K * s * s) rgb = Colour.argb(v, s, k) & 0xFFFFFF;   // a colour view
             else { int g = (int) (x * 255); rgb = (g << 16) | (g << 8) | g; }
             im.setRGB(k % s, k / s, rgb);
         }

@@ -11,7 +11,7 @@ public final class DesktopGpuCheck {
         int[][] cfg = {{0, 0}, {1, 1}, {2, 2}, {3, 0}, {1, 4}};
         boolean ok = true;
         for (int[] c : cfg) for (int kind = 0; kind < 3; kind++) {
-            Brain cpu = new Brain(c[0], c[1], 7, 2), gb = new Brain(c[0], c[1], 7, 2); int n = cpu.S * cpu.S, B = 2;
+            Brain cpu = new Brain(c[0], c[1], 7, 2), gb = new Brain(c[0], c[1], 7, 2); int n = cpu.K * cpu.S * cpu.S, B = 2;
             Random r = new Random(3); for (int k = 0; k < cpu.P.length; k++) { cpu.P[k] += (float) r.nextGaussian() * 0.02f; gb.P[k] = cpu.P[k]; }
             float[][] xs = new float[B][n], ys = new float[B][n], as = new float[B][Brain.A];
             for (int b = 0; b < B; b++) { for (int k = 0; k < n; k++) { xs[b][k] = r.nextFloat(); ys[b][k] = r.nextFloat(); } for (int k = 0; k < Brain.A; k++) as[b][k] = (float) r.nextGaussian(); }
