@@ -31,6 +31,9 @@ import java.util.Random;
  * Learn, on a computer: the brain learns to predict what the camera will see 0.2 s ahead. A webcam doesn't move,
  * so there is no self-motion here (the phone version has it): what it learns is how the world in front of it moves
  * by itself: you, your hands, things you show it. "Imagine" lets it continue the scene on its own for 5 s.
+ * From one still picture it can't tell which way things are going, so each view is first pushed on along the motion
+ * it had since 0.2 s earlier (MotionAhead) and the brain learns what that push gets wrong; while imagining, the motion
+ * between its last two imagined views pushes the next one, so movement carries on instead of freezing.
  */
 final class LearnView extends JPanel implements Webcam.Listener {
     static final long HORIZON_NS = 200_000_000L;   // 0.2 s
@@ -43,6 +46,8 @@ final class LearnView extends JPanel implements Webcam.Listener {
 
     private final Object frameLock = new Object();
     private byte[][] frames = new byte[MAXF][]; private final long[] frameT = new long[MAXF]; private long fN = 0;
+    /** each view pushed on by its motion since 0.2 s earlier (MotionAhead): what the brain is shown; null until known */
+    private byte[][] ahead = new byte[MAXF][];
     private volatile int S = 32, resIdx, widthIdx;
     private volatile boolean active = false, paused = false, useGpu, dreamRequest = false;
     private Brain brain; private Thread trainer; private volatile boolean training = false;
@@ -93,7 +98,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
 
     private void startBrain() {
         S = Brain.RES[resIdx];
-        synchronized (frameLock) { frames = new byte[MAXF][]; fN = 0; }
+        synchronized (frameLock) { frames = new byte[MAXF][]; ahead = new byte[MAXF][]; fN = 0; }
         brain = new Brain(resIdx, widthIdx, 1, Ui.threads());
         Reservoir mem = new Reservoir(Reservoir.capFor(MAXF), Colour.bytes(S), System.nanoTime());
         if (memoryFile().exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(memoryFile())))) { mem.load(in); } catch (Exception ignored) { }
@@ -134,7 +139,18 @@ final class LearnView extends JPanel implements Webcam.Listener {
     @Override public void onFrame(Webcam c, long t) {
         int s = S; byte[] f = Webcam.colourSquare(c.latest(), s);
         if (f == null) return;
-        synchronized (frameLock) { if (s != S) return; int k = (int) (fN % MAXF); frames[k] = f; frameT[k] = t; fN++; }
+        long j; byte[] before;
+        synchronized (frameLock) { if (s != S) return; j = fN; int k = (int) (j % MAXF); frames[k] = f; frameT[k] = t; ahead[k] = null; fN++;
+            long b = back(j); before = b < 0 ? null : frames[(int) (b % MAXF)]; }
+        if (before == null || before.length != f.length || (s > 128 && j % 2 == 1)) return;   // at 256 px (~14 ms each) every other view is enough
+        byte[] a = MotionAhead.ahead(before, f, s);   // a few ms, once per view (not per learning step)
+        synchronized (frameLock) { int k = (int) (j % MAXF); if (frames[k] == f) ahead[k] = a; }
+    }
+    /** index of the frame closest to t(j) − 0.2 s, or −1 (call holding frameLock) */
+    private long back(long j) {
+        long tj = frameT[(int) (j % MAXF)], best = -1, bd = Long.MAX_VALUE;
+        for (long i = j - 1; i >= Math.max(0, j - 40) && i > fN - MAXF; i--) { long d = Math.abs(tj - HORIZON_NS - frameT[(int) (i % MAXF)]); if (d < bd) { bd = d; best = i; } }
+        return bd < 60_000_000L ? best : -1;
     }
 
     // ------------------------------------------------------------------ learning
@@ -224,24 +240,28 @@ final class LearnView extends JPanel implements Webcam.Listener {
             long now = System.currentTimeMillis(); long avail; synchronized (frameLock) { avail = fN; }
             if (dreamRequest) {
                 dreamRequest = false;
-                byte[] last; synchronized (frameLock) { last = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; }
+                byte[] last, before; synchronized (frameLock) { last = avail > 0 ? frames[(int) ((avail - 1) % MAXF)] : null; long b = avail > 0 ? back(avail - 1) : -1; before = b < 0 ? null : frames[(int) (b % MAXF)]; }
                 if (last != null && last.length == Colour.bytes(br.S)) {
                     if (gb != null) gb.syncParams();
                     dream = new float[26][]; dream[0] = Colour.toF(last, br.S);
-                    for (int k = 1; k < dream.length; k++) { float[] x = br.predict(dream[k - 1], zero); for (int q = 0; q < x.length; q++) x[q] = Math.max(0, Math.min(1, x[q])); dream[k] = x; }
+                    // each imagined view is pushed on by the motion between the two before it, then the brain corrects it
+                    float[] prevD = before != null && before.length == last.length ? Colour.toF(before, br.S) : dream[0];
+                    for (int k = 1; k < dream.length; k++) {
+                        float[] x = br.predict(MotionAhead.ahead(prevD, dream[k - 1], br.S), zero); for (int q = 0; q < x.length; q++) x[q] = Math.max(0, Math.min(1, x[q]));
+                        prevD = dream[k - 1]; dream[k] = x; }
                     dreamStart = System.currentTimeMillis();
                 }
             }
             boolean trained = false;
             if (!paused && avail > 40) {
-                float[][] xs = new float[B][], ys = new float[B][], as = new float[B][]; int got = 0;
+                float[][] xs = new float[B][], ys = new float[B][], as = new float[B][], plain = new float[B][]; int got = 0;   // plain: the view as seen (for the copying curve)
                 Reservoir mem = memory;
                 if (mem != null) {
                     // every new moment is offered once to long-term memory (once its view 0.2 s later has arrived)
                     for (long i = Math.max(offered + 1, avail - MAXF + 2); i < avail - 2; i++) {
                         long j; byte[] xb, yb;
                         synchronized (frameLock) { if (frameT[(int) ((avail - 1) % MAXF)] - frameT[(int) (i % MAXF)] < HORIZON_NS + 60_000_000L) break;
-                            j = partner(i, avail); xb = frames[(int) (i % MAXF)]; yb = j < 0 ? null : frames[(int) (j % MAXF)]; }
+                            j = partner(i, avail); xb = ahead[(int) (i % MAXF)]; yb = j < 0 ? null : frames[(int) (j % MAXF)]; }
                         offered = i;
                         if (xb != null && yb != null) mem.offer(xb, zero, yb);
                     }
@@ -253,15 +273,17 @@ final class LearnView extends JPanel implements Webcam.Listener {
                 }
                 for (int tries = 0; tries < B * 6 && got < B; tries++) {
                     long lo = Math.max(0, avail - MAXF + 2), hi = avail - 2; if (hi <= lo) break;
-                    long i = lo + (long) (rnd.nextDouble() * (hi - lo)), j; byte[] xb, yb;
-                    synchronized (frameLock) { j = partner(i, avail); if (j < 0) continue; xb = frames[(int) (i % MAXF)]; yb = frames[(int) (j % MAXF)]; }
-                    if (xb == null || yb == null || xb.length != Colour.bytes(br.S) || yb.length != xb.length) continue;
-                    xs[got] = Colour.toF(xb, br.S); ys[got] = Colour.toF(yb, br.S); as[got] = zero; got++;
+                    long i = lo + (long) (rnd.nextDouble() * (hi - lo)), j; byte[] xb, yb, pb;
+                    synchronized (frameLock) { j = partner(i, avail); if (j < 0) continue; xb = ahead[(int) (i % MAXF)]; pb = frames[(int) (i % MAXF)]; yb = frames[(int) (j % MAXF)]; }
+                    if (xb == null || yb == null || pb == null || xb.length != Colour.bytes(br.S) || yb.length != xb.length || pb.length != xb.length) continue;
+                    xs[got] = Colour.toF(xb, br.S); ys[got] = Colour.toF(yb, br.S); plain[got] = Colour.toF(pb, br.S); as[got] = zero; got++;
                 }
                 if (got == B) {
                     float lb;
                     try { lb = gb != null ? gb.train(xs, as, ys) : br.train(xs, as, ys); if (guard.check(lb, gb)) lb = (float) eB; } catch (RuntimeException e) { return; }
-                    double lc = 0; for (int b = 0; b < B; b++) for (int k = 0; k < xs[b].length; k++) { double e = xs[b][k] - ys[b][k]; lc += e * e; } lc /= B * xs[0].length;
+                    double lc = 0; int nc = 0;   // copying the view as seen (not the pushed one): the no-learning baseline
+                    for (int b = 0; b < B; b++) { if (plain[b] == null) continue; nc++; for (int k = 0; k < xs[b].length; k++) { double e = plain[b][k] - ys[b][k]; lc += e * e; } }
+                    lc = nc == 0 ? eC : lc / (nc * (double) xs[0].length);
                     double al = eC == 0 ? 1 : steps - s0 < 30 ? 0.3 : 0.02;
                     eC += al * (lc - eC); eB += al * (lb - eB); steps++; trained = true; msg = null;
                     if (steps % 10 == 0 || now - lastHist > 2000) { lastHist = now; hC = append(hC, (float) eC); hB = append(hB, (float) eB); }
@@ -272,15 +294,15 @@ final class LearnView extends JPanel implements Webcam.Listener {
                 try { Thread.sleep(30); } catch (InterruptedException e) { return; }
             }
             if (now - lastViz > 120) {
-                lastViz = now; Snap sn = new Snap(); byte[] cur = null, old = null;
+                lastViz = now; Snap sn = new Snap(); byte[] cur = null, old = null, oldAhead = null;
                 synchronized (frameLock) {
                     long j = fN - 1;
                     if (j > 10) { long ti = frameT[(int) (j % MAXF)] - HORIZON_NS, bi = -1, bd = Long.MAX_VALUE;
                         for (long i = j - 1; i >= Math.max(0, j - 40); i--) { long d = Math.abs(frameT[(int) (i % MAXF)] - ti); if (d < bd) { bd = d; bi = i; } }
-                        if (bi >= 0 && bd < 60_000_000L) { cur = frames[(int) (j % MAXF)]; old = frames[(int) (bi % MAXF)]; } }
+                        if (bi >= 0 && bd < 60_000_000L) { cur = frames[(int) (j % MAXF)]; old = frames[(int) (bi % MAXF)]; oldAhead = ahead[(int) (bi % MAXF)]; } }
                 }
                 if (cur != null && old != null && cur.length == Colour.bytes(br.S) && old.length == cur.length) {
-                    float[] c = Colour.toF(cur, br.S), o = Colour.toF(old, br.S);
+                    float[] c = Colour.toF(cur, br.S), o = Colour.toF(oldAhead != null && oldAhead.length == old.length ? oldAhead : old, br.S);
                     try { sn.imagined = gb != null ? gb.predict(o, zero) : br.predict(o, zero); } catch (RuntimeException e) { return; }
                     sn.now = c; sn.surprise = Colour.surprise(sn.imagined, c, br.S);
                 }
