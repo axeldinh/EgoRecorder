@@ -76,6 +76,8 @@ public final class Brain {
      *  slowly-moving copy of the encoder (exponential average of its weights, no gradient; LayerNorm per position), as in
      *  BYOL / I-JEPA / V-JEPA. 0 = off (pixel learning only, as before). Processor engine only. */
     float latentW = 0f;
+    /** latent weight of the "Hybrid" learning setting in the apps (best on COIL-100 of those tried, see LatentTest) */
+    public static final float HYBRID_W = 0.05f;
     /** true: the pixel error only teaches the decoder (up path and last conv) how to draw; the encoder and the movement core
      *  learn only from the latent loss (pure JEPA). false: both losses shape everything (hybrid). */
     boolean detach = false;

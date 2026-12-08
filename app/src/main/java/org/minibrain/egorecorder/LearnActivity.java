@@ -98,6 +98,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
     // ---- brains & training
     private volatile int resIdx = 0, widthIdx = 1;
     private volatile boolean blindOn = true, useGpu = true;
+    /** "Learning: hybrid": pixels plus JEPA-style latent prediction (Brain.setLatent); processor engine only */
+    private volatile boolean hybrid = false;
     private Brain motion, blind;
     private Thread trainer;
     private volatile boolean training = false, paused = false;
@@ -190,6 +192,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         widthIdx = Math.min(Brain.WIDTHS.length - 1, getPreferences(MODE_PRIVATE).getInt("width", 1));
         blindOn = getPreferences(MODE_PRIVATE).getBoolean("blind", true);
         useGpu = getPreferences(MODE_PRIVATE).getBoolean("gpu", true);
+        hybrid = getPreferences(MODE_PRIVATE).getBoolean("hybrid", false);
         markSize();
     }
 
@@ -235,6 +238,14 @@ public class LearnActivity extends Activity implements SensorEventListener {
             getPreferences(MODE_PRIVATE).edit().putBoolean("blind", blindOn).apply(); stopBrains(true); startBrains(); });   // restart: with or without the twin, the fastest engine can differ
         r3.addView(gpuB, cell()); r3.addView(blindB, cell());
         box.addView(r3);
+        LinearLayout r3b = new LinearLayout(this);
+        Button hyB = Nav.pill(this, hybrid ? "Learning: hybrid" : "Learning: pixels", hybrid);
+        hyB.setOnClickListener(v -> { settings.dismiss(); hybrid = !hybrid; getPreferences(MODE_PRIVATE).edit().putBoolean("hybrid", hybrid).apply();
+            DebugReport.log("learning switched to " + (hybrid ? "hybrid" : "pixels")); stopBrains(true); startBrains(); });
+        r3b.addView(hyB, cell()); box.addView(r3b);
+        TextView hh = new TextView(this); hh.setTextColor(Nav.MUTED); hh.setTextSize(11); hh.setPadding(6, 4, 6, 8);
+        hh.setText("Hybrid: besides drawing the next view, the brain predicts how it will itself describe it (JEPA-style). In tests it recognised objects a bit better but predicted pixels a bit worse. Runs on the processor only, so it is slower. Same brain: use \"New brain\" for a clean comparison.");
+        box.addView(hh);
         TextView hint = new TextView(this); hint.setTextColor(Nav.MUTED); hint.setTextSize(11); hint.setPadding(6, 4, 6, 8);
         hint.setText("The blind twin learns without knowing how the phone moved, to show what motion adds. Turn it off to learn twice as fast.");
         box.addView(hint);
@@ -268,7 +279,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                  .put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + " (" + android.os.Build.DEVICE + "), Android " + android.os.Build.VERSION.RELEASE
                          + " / SDK " + android.os.Build.VERSION.SDK_INT + ", " + String.join(" ", android.os.Build.SUPPORTED_ABIS))
                  .put("screen", "Learn").put("detail", Brain.RES_NAMES[resIdx]).put("brain size", Brain.WIDTH_NAMES[widthIdx])
-                 .put("GPU setting", useGpu).put("blind twin", blindOn).put("paused", paused)
+                 .put("GPU setting", useGpu).put("blind twin", blindOn).put("learning", hybrid ? "hybrid (latent weight " + Brain.HYBRID_W + ")" : "pixels").put("paused", paused)
                  .put("engine", s.engine).put("message", s.msg)
                  .put("steps", s.steps).put("views/step", s.batch).put("steps/s", String.format(Locale.US, "%.2f", s.sps)).put("frames seen", s.frames)
                  .put("error copy / blind / motion / turn", String.format(Locale.US, "%.6f / %.6f / %.6f / %.6f", s.eCopy, s.eBlind, s.eMotion, s.eTurn))
@@ -487,6 +498,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         synchronized (frameLock) { MAXF = maxFrames(S); frames = new byte[MAXF][]; ahead = new byte[MAXF][]; fN = 0; }
         aheadDone = 0;
         motion = new Brain(resIdx, widthIdx, 1, threads); blind = new Brain(resIdx, widthIdx, 1, threads);
+        if (hybrid) { motion.setLatent(Brain.HYBRID_W, false); blind.setLatent(Brain.HYBRID_W, false); }   // both, so the twin comparison stays fair
         memory = loadMemory();
         calib = new EgoWarp.Calib(getPreferences(MODE_PRIVATE).getInt("signs", EgoWarp.DEFAULT_SIGNS));
         Snap sn = new Snap();
@@ -618,9 +630,10 @@ public class LearnActivity extends Activity implements SensorEventListener {
         float cpuV = sp.getFloat("cpu_r" + resIdx + "_w" + widthIdx, 0), gpuV = sp.getFloat("gpu_r" + resIdx + "_w" + widthIdx, 0);
         // (with the twin off, the GPU and the processor learn together, see trainSteps, which beats either alone)
         boolean cpuFaster = blindOn && cpuV > 0 && gpuV > 0 && cpuV / 2 > 1.1f * gpuV;
-        if (useGpu && cpuFaster)
+        if (useGpu && hybrid) engine += " (hybrid learning runs on the processor only)";
+        else if (useGpu && cpuFaster)
             engine += String.format(Locale.US, " (faster than the GPU for this size: %.0f vs %.0f views/s)", cpuV / 2, gpuV);
-        if (useGpu && !cpuFaster) {
+        if (useGpu && !cpuFaster && !hybrid) {
             try {
                 String key = "kern_r" + resIdx + "_w" + widthIdx, pref = getPreferences(MODE_PRIVATE).getString(key, null);
                 int kind = -1;
@@ -880,7 +893,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     ParallaxSeg.Result pr = pseg.update(oldTurned, cur, mo.S, focal, Rt);   // needs no trained brain
                     sn.moving = pr.at(pr.moving, mo.S); sn.regions = pr.at(pr.labels, mo.S);
                 }
-                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + (shared ? " · processor learns alongside: " + bc + " of " + (B + bc) + " views/step" : "") + gMo.note();
+                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + (shared ? " · processor learns alongside: " + bc + " of " + (B + bc) + " views/step" : "") + gMo.note() + (mo.latent() ? String.format(Locale.US, " · hybrid learning, latent error %.3f", mo.latentLoss()) : "");
                 sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = shared ? B + bc : B;
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
