@@ -137,7 +137,10 @@ final class LearnView extends JPanel implements Webcam.Listener {
             try {
                 metal = new MetalBrain(br, B); String err = selfTest(br, metal, B);
                 if (err != null) throw new IllegalStateException(err);
-                gb = metal; engine = "graphics chip, Metal (" + MetalBrain.WHY + ")";
+                // some Macs (older Intel graphics, virtual machines) are slower on the GPU than on the processor: keep the faster
+                double[] vps = speeds(br, metal, B);
+                if (vps[0] < vps[1]) throw new IllegalStateException(String.format(Locale.US, "slower here: %.0f vs %.0f views/s", vps[0], vps[1]));
+                gb = metal; engine = String.format(Locale.US, "graphics chip, Metal (%s), %.0f× the processor", MetalBrain.WHY, vps[0] / vps[1]);
             } catch (Throwable e) {
                 if (metal != null) metal.close(); metal = null; gb = null;
                 engine += " (Metal off: " + e.getMessage() + ")";
@@ -166,6 +169,19 @@ final class LearnView extends JPanel implements Webcam.Listener {
             if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
             if (metal != null) metal.close();
         }
+    }
+
+    /** views per second on {trainer, processor}, timed on blank views without changing the brain */
+    static double[] speeds(Brain br, MetalBrain m, int B) {
+        int n = br.cin.ci * br.S * br.S; float[][] x = new float[B][n], a = new float[B][Brain.A];
+        int t0 = br.t; m.train(x, a, x);
+        long s0 = System.nanoTime(); int steps = 0; while (steps < 3 || (steps < 20 && System.nanoTime() - s0 < 1_000_000_000L)) { m.train(x, a, x); steps++; }
+        double gpu = steps * B / ((System.nanoTime() - s0) / 1e9);
+        m.which = 0; MetalBrain.setState(m.h, 0, br.P, br.m, br.v); br.t = t0;   // undo: the Brain itself was not touched
+        float[] P = br.P.clone(), mm = br.m.clone(), vv = br.v.clone();
+        long c0 = System.nanoTime(); br.train(x, a, x); double cpu = B / ((System.nanoTime() - c0) / 1e9);
+        System.arraycopy(P, 0, br.P, 0, P.length); System.arraycopy(mm, 0, br.m, 0, mm.length); System.arraycopy(vv, 0, br.v, 0, vv.length); br.t = t0;
+        return new double[]{gpu, cpu};
     }
 
     static String selfTest(Brain b, Trainer g, int B) {
