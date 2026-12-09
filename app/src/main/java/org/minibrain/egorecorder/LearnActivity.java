@@ -635,11 +635,28 @@ public class LearnActivity extends Activity implements SensorEventListener {
         }
     }
 
+    /** Outlines of still things in one view, taught by the motion outlines (StillSeg); one for all sizes, kept in stillseg.bin. */
+    private StillSeg stillSeg;
+    private synchronized StillSeg stillSeg() {
+        if (stillSeg == null) {
+            stillSeg = new StillSeg(1);
+            File f = new File(getFilesDir(), "stillseg.bin");
+            if (f.exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+                if (!stillSeg.load(in)) stillSeg = new StillSeg(1);
+            } catch (Exception e) { stillSeg = new StillSeg(1); DebugReport.log("could not load the still outlines", e); }
+        }
+        return stillSeg;
+    }
+    private void saveStillSeg() {
+        StillSeg ss = stillSeg; if (ss == null || ss.steps() == 0) return;
+        synchronized (ss) { try { BrainBackup.atomic(new File(getFilesDir(), "stillseg.bin"), ss::save); } catch (Exception e) { DebugReport.log("could not save the still outlines", e); } }
+    }
+
     private void stopBrains(boolean save) {
         training = false;
         if (trainer != null) { try { trainer.join(15000); } catch (InterruptedException ignored) { } }
         if (aheadThread != null) { try { aheadThread.join(2000); } catch (InterruptedException ignored) { } }
-        if (save && motion != null) { saveBrain(motion, "motion"); saveBrain(blind, "blind"); saveHistory(); saveMemory(); }
+        if (save && motion != null) { saveBrain(motion, "motion"); saveBrain(blind, "blind"); saveHistory(); saveMemory(); saveStillSeg(); }
         if (motion != null) { motion.shutdown(); blind.shutdown(); }
         motion = blind = null;
     }
@@ -835,6 +852,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
         long lastViz = 0, lastHist = 0, lastSave = System.currentTimeMillis(); double eT = 0; boolean calSaved = false;
         final Guard gMo = new Guard(mo), gBl = new Guard(bl);   // if learning blows up (NaN), go back to the last good copy and slow down
         final ParallaxSeg pseg = new ParallaxSeg(6);   // outlines of things from motion parallax; a fresh one per run (detail change, New brain, resume)
+        final StillSeg still = stillSeg();             // learns from pseg's outlines to find them in a still view
+        String segNote = "";
         // With the twin off, the processor would sit idle while the GPU learns: it takes a share of every batch instead (both work out
         // gradients at the same time, added on the GPU, one Adam step). The share adapts so neither waits long for the other.
         final boolean shared = gm != null && !blindOn;
@@ -951,7 +970,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                 // save every 2 minutes while learning, so a crash or the phone closing the app loses at most that much
                 if (nowMs - lastSave > 120_000) {
                     lastSave = nowMs;
-                    try { if (gm != null) gm.syncAll(); saveBrain(mo, "motion"); saveHistory(); } catch (RuntimeException e) { DebugReport.log("periodic save failed", e); }
+                    try { if (gm != null) gm.syncAll(); saveBrain(mo, "motion"); saveHistory(); saveStillSeg(); } catch (RuntimeException e) { DebugReport.log("periodic save failed", e); }
                 }
             } else {
                 if (paused) msg = "Learning paused. Its memory of the last minute is kept.";
@@ -984,8 +1003,17 @@ public class LearnActivity extends Activity implements SensorEventListener {
                     sn.surprise = Colour.surprise(sn.imagined, cur, mo.S);
                     ParallaxSeg.Result pr = pseg.update(oldTurned, cur, mo.S, focal, Rt);   // needs no trained brain
                     sn.moving = pr.at(pr.moving, mo.S); sn.regions = pr.at(pr.labels, mo.S);
+                    // the phone moved sideways: parallax showed where things end, so teach the still-view learner with it.
+                    // It didn't (held still, or only turned): parallax has nothing to go on, so the outlines of still things
+                    // come from the still-view learner once it has learned enough; what moves by itself still comes from pseg.
+                    synchronized (still) {
+                        if (pr.translation != null && pseg.calls >= 2) still.learn(cur, mo.S, pr.labels);
+                        else if (still.steps() >= StillSeg.READY) sn.regions = StillSeg.at(still.segment(cur, mo.S, 6), mo.S);
+                        segNote = still.steps() < StillSeg.READY ? String.format(Locale.US, " · still outlines: learning from motion %d/%d", still.steps(), StillSeg.READY)
+                            : pr.translation == null ? " · outlines from the still view" : " · outlines from motion";
+                    }
                 }
-                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + (shared ? " · processor learns alongside: " + bc + " of " + (B + bc) + " views/step" : "") + gMo.note() + (mo.latent() ? String.format(Locale.US, " · hybrid learning, latent error %.3f", mo.latentLoss()) : "");
+                sn.filters = gm != null ? gm.firstFilters() : mo.firstFilters(); sn.S = mo.S; sn.C1 = mo.C1; sn.res = resIdx; sn.width = widthIdx; sn.blindOn = blindOn; sn.engine = engine + (shared ? " · processor learns alongside: " + bc + " of " + (B + bc) + " views/step" : "") + gMo.note() + segNote + (mo.latent() ? String.format(Locale.US, " · hybrid learning, latent error %.3f", mo.latentLoss()) : "");
                 sn.steps = steps; sn.frames = Math.min(n, MAXF); sn.batch = shared ? B + bc : B;
                 double secs = (nowMs - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBlind = hB; sn.hMotion = hM;
