@@ -98,7 +98,11 @@ public class ObjectsActivity extends Activity {
     private WorldBrain brain; private Thread worker; private volatile boolean running = false;
     /** learning ran out of memory at this detail and size */
     private volatile boolean tooBig = false;
-    private volatile boolean learning = true, showRegions = false, teaching = false;
+    private volatile boolean learning = true, showRegions = false, teaching = false, discovering = false;
+    /** finds things by itself: follows the still-view regions and keeps views of each (Discovery); only used by the loop thread */
+    private final Discovery disc = new Discovery();
+    private volatile boolean flushDiscovery = false;
+    private Button discoverBtn;
 
     // taught objects (guarded by objLock): name + views (side×side bytes, see ObjectViews)
     static final class Obj { String name; List<byte[]> views = new ArrayList<>(); float[][] emb; }
@@ -106,7 +110,7 @@ public class ObjectsActivity extends Activity {
     private final List<Obj> objects = new ArrayList<>();
     private final List<byte[]> pending = new ArrayList<>();
 
-    static final class Snap { String label = "", detail = ""; float score; int[] regions; int regionsN = WorldBrain.G; float[] heard; int K = 5; long steps; double sps; String msg = null; }
+    static final class Snap { List<boolean[]> following; int found; String label = "", detail = ""; float score; int[] regions; int regionsN = WorldBrain.G; float[] heard; int K = 5; long steps; double sps; String msg = null; }
 
     // ---- the chosen object (ObjectMask): painted on the overlay, followed on the camera thread; guarded by itself
     private final ObjectMask om = new ObjectMask();
@@ -153,9 +157,13 @@ public class ObjectsActivity extends Activity {
             else if (e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) { teaching = false; teachBtn.setText(teachText()); askName(); }
             return true; });
         regionsBtn = pill("Regions: off"); regionsBtn.setOnClickListener(v -> { showRegions = !showRegions; regionsBtn.setText(showRegions ? "Regions: on" : "Regions: off"); });
+        discoverBtn = pill("Discover: off"); discoverBtn.setOnClickListener(v -> {
+            if (!discovering) { StillSeg ss = still; if (ss == null || !ss.ready()) { Toast("Discovering needs outlines: first walk about for a minute in Learn (it learns them from motion)."); return; } }
+            discovering = !discovering; if (!discovering) flushDiscovery = true; discoverBtn.setText(discovering ? "Discover: on" : "Discover: off"); });
         learnBtn = pill("Learning: on"); learnBtn.setOnClickListener(v -> { learning = !learning; learnBtn.setText(learning ? "Learning: on" : "Learning: off"); });
         bottom.addView(teachBtn, new LinearLayout.LayoutParams(0, 150, 1.6f));
         bottom.addView(regionsBtn, new LinearLayout.LayoutParams(0, 150, 1));
+        bottom.addView(discoverBtn, new LinearLayout.LayoutParams(0, 150, 1));
         bottom.addView(learnBtn, new LinearLayout.LayoutParams(0, 150, 1));
         root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout row2 = new LinearLayout(this); row2.setPadding(16, 0, 16, 12);
@@ -270,6 +278,34 @@ public class ObjectsActivity extends Activity {
             }).setNegativeButton("Discard", null).show();
     }
 
+    /** things found by discovering since the screen opened */
+    private volatile int discovered = 0;
+    /** How alike two sets of views look: for each view of a, its best match among b's, averaged. */
+    static float likeness(float[][] a, float[][] b) {
+        if (a == null || b == null || a.length == 0 || b.length == 0) return -1;
+        float tot = 0; for (float[] x : a) { float mx = -1; for (float[] y : b) { float s = 0; for (int k = 0; k < x.length; k++) s += x[k] * y[k]; mx = Math.max(mx, s); } tot += mx; }
+        return tot / a.length;
+    }
+    /**
+     * A thing Discovery followed long enough: if its views look like an object already on the shelf, they are added to it
+     * (more sides of the same thing); otherwise it becomes a new unnamed object ("Thing 3"), to be named later — or never.
+     */
+    private void adopt(WorldBrain b, Discovery.Track t) {
+        float[][] em = new float[t.views.size()][]; for (int k = 0; k < em.length; k++) em[k] = embed(b, t.views.get(k), ObjectViews.side(t.views.get(k)), false);
+        List<Obj> objs; synchronized (objLock) { objs = new ArrayList<>(objects); }
+        Obj best = null; float bs = -1; for (Obj o : objs) { float s = likeness(em, o.emb); if (s > bs) { bs = s; best = o; } }
+        String msg;
+        synchronized (objLock) {
+            if (best != null && bs >= SAME_THING) { best.views.addAll(t.views); while (best.views.size() > 200) best.views.remove(0); best.emb = null; msg = "Saw “" + best.name + "” again: " + t.views.size() + " more views"; }
+            else { int k = 1; while (true) { String nm = "Thing " + k; boolean used = false; for (Obj o : objects) if (o.name.equalsIgnoreCase(nm)) used = true; if (!used) break; k++; }
+                Obj o = new Obj(); o.name = "Thing " + k; o.views.addAll(t.views); o.emb = em; objects.add(o); discovered++; msg = "Found a new thing: “" + o.name + "” (" + t.views.size() + " views). Tap it on the shelf to name it."; }
+        }
+        DebugReport.log("discovery: " + msg + String.format(Locale.US, " (closest match %.2f)", bs));
+        saveObjects(); refreshShelf(); Toast(msg);
+    }
+    /** views of a found thing this alike (likeness) to a known object's are taken as the same thing */
+    static final float SAME_THING = 0.85f;
+
     private void Toast(String s) { runOnUiThread(() -> android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show()); }
 
     private void refreshShelf() {
@@ -282,12 +318,27 @@ public class ObjectsActivity extends Activity {
                 ImageView iv = new ImageView(this); byte[] mid = o.views.get(o.views.size() / 2); iv.setImageBitmap(gray(mid, ObjectViews.side(mid))); iv.setScaleType(ImageView.ScaleType.FIT_XY);
                 c.addView(iv, new LinearLayout.LayoutParams(130, 130));
                 TextView t = new TextView(this); t.setText(o.name + " · " + o.views.size()); t.setTextColor(Color.WHITE); t.setTextSize(11); c.addView(t);
-                c.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Forget “" + o.name + "”?")
-                        .setPositiveButton("Forget", (d, wh) -> { synchronized (objLock) { objects.remove(o); } saveObjects(); refreshShelf(); })
+                c.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("“" + o.name + "” · " + o.views.size() + " views")
+                        .setPositiveButton("Name it", (d, wh) -> rename(o))
+                        .setNeutralButton("Forget", (d, wh) -> { synchronized (objLock) { objects.remove(o); } saveObjects(); refreshShelf(); })
                         .setNegativeButton("Keep", null).show());
                 shelf.addView(c);
             }
         });
+    }
+
+    /** Names (or renames) an object; a name that is already on the shelf joins the two (same thing found twice). */
+    private void rename(Obj o) {
+        final EditText in = new EditText(this); in.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES); in.setText(o.name); in.selectAll();
+        new AlertDialog.Builder(this).setTitle("What is it?").setView(in).setPositiveButton("Save", (d, wh) -> {
+            String nm = in.getText().toString().trim(); if (nm.isEmpty()) return;
+            synchronized (objLock) {
+                Obj same = null; for (Obj x : objects) if (x != o && x.name.equalsIgnoreCase(nm)) same = x;
+                if (same != null) { same.views.addAll(o.views); while (same.views.size() > 200) same.views.remove(0); same.emb = null; objects.remove(o); }
+                else o.name = nm;
+            }
+            saveObjects(); refreshShelf();
+        }).setNegativeButton("Cancel", null).show();
     }
 
     static Bitmap gray(byte[] b, int s) { int[] c = new int[s * s]; for (int k = 0; k < s * s; k++) { int g = b[k] & 0xFF; c[k] = Color.rgb(g, g, g); } return Bitmap.createBitmap(c, s, s, Bitmap.Config.ARGB_8888); }
@@ -488,7 +539,7 @@ public class ObjectsActivity extends Activity {
     private void loop() {
         WorldBrain b = brain; AudioHead ah = audio; final int B = ObjectViews.batchFor(b.resIdx, b.widthIdx), BA = Math.min(16, Math.max(8, B)); long t0 = SystemClock.elapsedRealtime(), s0 = b.steps(), lastRec = 0, lastEmb = 0, lastSave = SystemClock.elapsedRealtime(); long iter = 0;
         Seg.KMeans km = new Seg.KMeans(5, 0.4f);
-        String label = "", detail = ""; float score = 0; int[] regions = null; int regionsN = WorldBrain.G; float[] heard = null;
+        String label = "", detail = ""; float score = 0; int[] regions = null; int regionsN = WorldBrain.G; float[] heard = null; List<boolean[]> following = null;
         while (running) {
             long now = SystemClock.elapsedRealtime(); long avail; int n = R;
             synchronized (frameLock) { avail = fN; }
@@ -565,7 +616,15 @@ public class ObjectsActivity extends Activity {
                         else if (best > 0.80f && (objs.size() == 1 || best - second > 0.02f)) { label = bn; detail = String.format(Locale.US, "match %.2f · next %.2f", best, Math.max(0, second)); }
                         else { label = "?"; detail = String.format(Locale.US, "closest: %s (%.2f)", bn, best); }
                         StillSeg ss = still; byte[] lc = lastColour;
-                        if (showRegions && ss != null && ss.ready() && lc != null) { regions = ss.segment(Colour.toF(lc, CS), CS, 6); regionsN = StillSeg.N; }
+                        int[] lab = ss != null && ss.ready() && lc != null && (showRegions || discovering) ? ss.segment(Colour.toF(lc, CS), CS, 6) : null;
+                        // ---- find things by itself: follow the regions, keep views of each; a thing followed long enough is added
+                        following = null;
+                        if (discovering && lab != null && !teaching) {
+                            for (Discovery.Track t : disc.update(lab, Colour.toF(lc, CS), CS, f, n, VS)) adopt(b, t);
+                            following = disc.following();
+                        }
+                        if (flushDiscovery) { flushDiscovery = false; for (Discovery.Track t : disc.flush()) adopt(b, t); }
+                        if (showRegions && lab != null) { regions = lab; regionsN = StillSeg.N; }
                         else if (showRegions) { regionsN = WorldBrain.G;
                             float[] full = toF(cropBytes(f, n, 0, 0, n, b.S), 1, 0);
                             float[] z = b.describeDeep(full); int C = b.C2, nn = WorldBrain.G * WorldBrain.G;
@@ -577,14 +636,15 @@ public class ObjectsActivity extends Activity {
                         float[] snd = ah.steps() > 300 ? ear.around(tf - 130_000_000L, loud) : null;
                         if (snd != null && loud[0] > 1.5f) heard = ah.where(b.describe(toF(cropBytes(f, n, 0, 0, n, b.S), 1, 0)), snd);
                     }
-                    Snap s = new Snap(); s.label = label; s.detail = detail; s.score = score; s.regions = regions; s.regionsN = regionsN; s.heard = heard; s.steps = b.steps();
+                    Snap s = new Snap(); s.label = label; s.detail = detail; s.score = score; s.regions = regions; s.regionsN = regionsN; s.heard = heard; s.following = following; s.found = discovered; s.steps = b.steps();
                     final String hearing = !micOn ? " · not listening (microphone off)" : ah.steps() == 0 ? " · listening" :
                             String.format(Locale.US, " · hearing: matches sights to sounds %.1f× better than chance", ah.lastAcc * BA);
                     double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
                     Chosen cs = chosen;
                     s.msg = teaching ? (cs.mask != null && cs.lost ? "Lost it — nothing is stored until the mask finds it again" : "Teaching: " + pending.size() + " views — move slowly around it")
                             : cs.mask != null && cs.lost ? "Lost the painted thing — point back at it, paint it again, or Clear mask"
-                            : erasing ? "Erase is on: rub out what isn't part of it" : null;
+                            : erasing ? "Erase is on: rub out what isn't part of it"
+                            : discovering ? String.format(Locale.US, "Discovering: following %d thing%s (yellow) · found %d — move slowly around things", s.following == null ? 0 : s.following.size(), s.following != null && s.following.size() == 1 ? "" : "s", discovered) : null;
                     snap = s; overlay.postInvalidate();
                     runOnUiThread(() -> status.setText(String.format(Locale.US, "%s brain · %,d learning steps · %.1f/s · %s engine%s", WorldBrain.RES_NAMES[resIdx], s.steps, s.sps, NativeConv.OK ? "native" : "Java",
                             (tooBig ? " · too big for this phone's memory: learning stopped, pick a smaller size (⚙)" : learning ? " · learning from what you look at" : " · learning paused") + hearing + sharedNote())));
@@ -626,6 +686,10 @@ public class ObjectsActivity extends Activity {
             if (s.regions != null) { int G = s.regionsN; float cs = W / G;
                 for (int k = 0; k < s.regions.length; k++) { p.setStyle(Paint.Style.FILL); p.setColor(COL[s.regions[k] % COL.length]);
                     cv.drawRect((k % G) * cs, top + (k / G) * cs, (k % G + 1) * cs, top + (k / G + 1) * cs, p); } }
+            if (s.following != null) { float cs = W / Discovery.N; p.setStyle(Paint.Style.FILL); p.setColor(0xCCFFD54F);   // things being followed: yellow outline
+                for (boolean[] m : s.following) for (int y = 0; y < Discovery.N; y++) for (int x = 0; x < Discovery.N; x++) { int i = y * Discovery.N + x; if (!m[i]) continue;
+                    boolean edge = x == 0 || y == 0 || x == Discovery.N - 1 || y == Discovery.N - 1 || !m[i - 1] || !m[i + 1] || !m[i - Discovery.N] || !m[i + Discovery.N];
+                    if (edge) cv.drawRect(x * cs + cs * 0.3f, top + y * cs + cs * 0.3f, (x + 1) * cs - cs * 0.3f, top + (y + 1) * cs - cs * 0.3f, p); } }
             if (s.heard != null) { float cs = W / WorldBrain.G, mx = 0; for (float w : s.heard) mx = Math.max(mx, w);
                 for (int k = 0; k < s.heard.length; k++) { float a = s.heard[k] / Math.max(1e-6f, mx); if (a < 0.35f) continue;
                     p.setStyle(Paint.Style.FILL); p.setColor(((int) (150 * a) << 24) | 0xFF9A1F);
