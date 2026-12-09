@@ -103,6 +103,11 @@ public class LearnActivity extends Activity implements SensorEventListener {
     private Brain motion, blind;
     private Thread trainer;
     private volatile boolean training = false, paused = false;
+    /** Which learning run is current. A run's thread can outlive stopBrains' wait (GPU set-up at a big detail can take
+     *  longer than that); it then finds its number is no longer current and stops instead of learning alongside the next
+     *  run, or picking up brains stopBrains already cleared (that crashed: Guard on a null brain). */
+    private volatile int run = 0;
+    private boolean current(int myRun) { return training && run == myRun; }
     private final Random rnd = new Random();
     /** long-term memory: moments drawn evenly from everything seen, a share of every batch is replayed from it */
     private volatile Reservoir memory;
@@ -373,7 +378,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
                  .put("long-term memory", memory == null ? "none" : "on");
                 r.curve("copy", s.hCopy).curve("blind", s.hBlind).curve("motion", s.hMotion);
                 r.view("now", s.now, s.S).view("imagined", s.imagined, s.S).view("surprise", s.surprise, s.S);
-                r.brain("motion", mo, 16L << 20).brain("blind", bl, 0).folder(getFilesDir());
+                r.brain("motion", mo, 16L << 20).brain("blind", bl, 0).objects(getFilesDir()).folder(getFilesDir());
                 final byte[] zip = r.toBytes(); final String name = DebugReport.fileName("EgoRecorder");
                 android.content.ContentValues cv = new android.content.ContentValues();
                 cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
@@ -596,7 +601,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
         sn.steps = st[0]; sn.res = resIdx; sn.width = widthIdx;
         snap = sn;
         training = true;
-        trainer = new Thread(this::trainLoop, "trainer");
+        final int myRun = ++run; final Brain mo0 = motion, bl0 = blind;   // this run's own brains: the fields are cleared when it stops
+        trainer = new Thread(() -> trainLoop(myRun, mo0, bl0), "trainer");
         trainer.setPriority(Thread.NORM_PRIORITY - 1);
         trainer.start();
         aheadThread = new Thread(this::aheadLoop, "motion-ahead");
@@ -724,9 +730,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
 
     /** The learning loop: sample moments from the last minute, learn, and refresh the visuals. */
     /** Sets up the GPU engine (with a self-test against the CPU engine), runs the learning loop, then brings everything back from the GPU. */
-    private void trainLoop() {
+    private void trainLoop(final int myRun, final Brain mo, final Brain bl) {
         int B = Brain.batchFor(resIdx, widthIdx);
-        Brain mo = motion, bl = blind;
         String engine = NativeConv.OK ? "native CPU" : "Java CPU";
         GpuApi gpu = null; GpuBrain gm = null, gbl = null;
         // the speed test's numbers for this size: on the processor the blind twin takes turns with the main brain, so it halves its speed
@@ -775,7 +780,8 @@ public class LearnActivity extends Activity implements SensorEventListener {
             }
         }
         DebugReport.log("learning " + Brain.RES_NAMES[resIdx] + " " + Brain.WIDTH_NAMES[widthIdx] + " on: " + engine + ", batch " + B);
-        try { trainLoopBody(B, gm, gbl, engine); }
+        if (!current(myRun)) { DebugReport.log("a stopped learning run ended after its set-up"); if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { } return; }
+        try { trainLoopBody(B, gm, gbl, engine, myRun, mo, bl); }
         finally {
             if (gm != null) try { gm.syncAll(); } catch (Throwable ignored) { }
             if (gpu != null) try { gpu.release(); } catch (Throwable ignored) { }
@@ -835,20 +841,19 @@ public class LearnActivity extends Activity implements SensorEventListener {
         }, "speedtest").start();
     }
 
-    private void trainLoopBody(final int B, GpuBrain gm, GpuBrain unused, String engine) {
-        Brain mo = motion, bl = blind;
+    private void trainLoopBody(final int B, GpuBrain gm, GpuBrain unused, String engine, int myRun, Brain mo, Brain bl) {
         Snap prev = snap;
         double eC = prev.eCopy, eB = prev.eBlind, eM = prev.eMotion;
         long steps = prev.steps, t0 = SystemClock.elapsedRealtime(), s0 = steps;
         float[] hC = prev.hCopy, hB = prev.hBlind, hM = prev.hMotion;
         String msg = prev.msg;
         java.util.concurrent.ExecutorService blindExec = java.util.concurrent.Executors.newSingleThreadExecutor();
-        try { trainSteps(B, gm, engine, mo, bl, prev, eC, eB, eM, steps, t0, s0, hC, hB, hM, msg, blindExec); }
+        try { trainSteps(B, gm, engine, mo, bl, prev, eC, eB, eM, steps, t0, s0, hC, hB, hM, msg, blindExec, myRun); }
         finally { blindExec.shutdownNow(); }
     }
 
     private void trainSteps(final int B, GpuBrain gm, String engine, Brain mo, Brain bl, Snap prev, double eC, double eB, double eM, long steps, long t0, long s0,
-                            float[] hC, float[] hB, float[] hM, String msg, java.util.concurrent.ExecutorService blindExec) {
+                            float[] hC, float[] hB, float[] hM, String msg, java.util.concurrent.ExecutorService blindExec, int myRun) {
         long lastViz = 0, lastHist = 0, lastSave = System.currentTimeMillis(); double eT = 0; boolean calSaved = false;
         final Guard gMo = new Guard(mo), gBl = new Guard(bl);   // if learning blows up (NaN), go back to the last good copy and slow down
         final ParallaxSeg pseg = new ParallaxSeg(6);   // outlines of things from motion parallax; a fresh one per run (detail change, New brain, resume)
@@ -862,7 +867,7 @@ public class LearnActivity extends Activity implements SensorEventListener {
         long viewsM = 0, viewsB = 0;   // views each brain has learned from since this start
         long offered;                  // frames up to here have been offered to long-term memory
         synchronized (frameLock) { offered = fN - 1; }
-        while (training) {
+        while (current(myRun)) {
             long nowMs = SystemClock.elapsedRealtime();
             // ---- gather a batch of (view, movement, view 0.2 s later)
             // xs: the view as it was; xw: the same view turned the way the gyroscope says the phone turned (what the motion brain gets)
