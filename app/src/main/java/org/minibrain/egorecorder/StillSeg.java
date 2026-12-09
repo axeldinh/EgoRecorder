@@ -128,6 +128,28 @@ public final class StillSeg {
         return any ? o : null;
     }
 
+    /** The learner saved in f, or null if there is none (or it can't be read). Read-only use: e.g. Objects borrowing Learn's. */
+    public static StillSeg loadFile(java.io.File f) {
+        if (f == null || !f.exists()) return null;
+        try (DataInputStream in = new DataInputStream(new java.io.BufferedInputStream(new java.io.FileInputStream(f)))) {
+            StillSeg s = new StillSeg(1); return s.load(in) ? s : null;
+        } catch (IOException | RuntimeException e) { return null; }
+    }
+
+    /** has it learned enough for its outlines to be shown */
+    public boolean ready() { return t >= READY; }
+
+    /**
+     * The region of labels (N×N) under (u, v) in 0..1 of the view, as a mask, or null if that region covers more than
+     * maxShare of the view (most likely the background, not a thing).
+     */
+    public static boolean[] regionAt(int[] labels, float u, float v, float maxShare) {
+        int x = Math.max(0, Math.min(N - 1, (int) (u * N))), y = Math.max(0, Math.min(N - 1, (int) (v * N))), l = labels[y * N + x];
+        boolean[] m = new boolean[N * N]; int c = 0;
+        for (int i = 0; i < N * N; i++) if (labels[i] == l) { m[i] = true; c++; }
+        return c > maxShare * N * N ? null : m;
+    }
+
     /** labels N×N scaled to S×S (nearest) */
     public static int[] at(int[] map, int S) {
         int[] o = new int[S * S];

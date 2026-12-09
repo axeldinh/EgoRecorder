@@ -86,6 +86,10 @@ public class ObjectsActivity extends Activity {
     private final Hearing ear = new Hearing();
     private AudioHead audio; private Thread mic; private volatile boolean micOn = false;
     private volatile int R = 64;          // stored frame side (= 2·S)
+    /** the newest view in colour (CS×CS, Colour's layout), for finding things with the still-view outlines */
+    private volatile byte[] lastColour; static final int CS = 64;
+    /** Learn's still-view learner (outlines of things in one view, taught by motion), borrowed read-only; null until saved */
+    private volatile StillSeg still;
 
     private volatile int resIdx = 0, widthIdx = 1;
     /** side taught views are stored at for the current detail (ObjectViews.viewSide); each stored view keeps its own */
@@ -102,7 +106,7 @@ public class ObjectsActivity extends Activity {
     private final List<Obj> objects = new ArrayList<>();
     private final List<byte[]> pending = new ArrayList<>();
 
-    static final class Snap { String label = "", detail = ""; float score; int[] regions; float[] heard; int K = 5; long steps; double sps; String msg = null; }
+    static final class Snap { String label = "", detail = ""; float score; int[] regions; int regionsN = WorldBrain.G; float[] heard; int K = 5; long steps; double sps; String msg = null; }
 
     // ---- the chosen object (ObjectMask): painted on the overlay, followed on the camera thread; guarded by itself
     private final ObjectMask om = new ObjectMask();
@@ -186,8 +190,11 @@ public class ObjectsActivity extends Activity {
         if (!has) setErase(false);
     }
     /** a finger on the picture paints with a brush ~2 cells wide (of 32 across the square); with Erase on, "not this" */
+    private float downX, downY; private long downT; private boolean downHadMask;
     private boolean onPaintTouch(MotionEvent e) {
         if (teaching) return false;
+        if (e.getAction() == MotionEvent.ACTION_DOWN) { downX = e.getX(); downY = e.getY(); downT = e.getEventTime(); downHadMask = hasMask; }
+        if (e.getAction() == MotionEvent.ACTION_UP && !downHadMask && !erasing && tapChoose(e)) return true;
         boolean erase = erasing && hasMask;
         float W = overlay.getWidth(), top = (overlay.getHeight() - W) / 2; float[] g = lastGrey; if (g == null || W <= 0) return true;
         if (e.getAction() == MotionEvent.ACTION_DOWN && (e.getY() < top || e.getY() > top + W)) return false;   // outside the analysed square
@@ -197,6 +204,24 @@ public class ObjectsActivity extends Activity {
             ObjectMask.brush(p, x / W * ObjectMask.N, (y - top) / W * ObjectMask.N, 1.8f);
         }
         boolean has; synchronized (om) { om.paint(p, g, !erase); has = om.mask() != null; }
+        markMask(has); overlay.postInvalidate();
+        return true;
+    }
+
+    /**
+     * A quick tap (no mask yet) on a thing: choose the whole region the still-view outlines put it in, instead of painting it
+     * in. Needs Learn's still-view learner to have learned enough; returns false (the tap stays a dab of paint) otherwise,
+     * or when the tap lands on the background (a region covering most of the view).
+     */
+    private boolean tapChoose(MotionEvent e) {
+        float dp = getResources().getDisplayMetrics().density;
+        if (e.getEventTime() - downT > 350 || Math.hypot(e.getX() - downX, e.getY() - downY) > 12 * dp) return false;
+        StillSeg ss = still; byte[] lc = lastColour; float[] g = lastGrey; float W = overlay.getWidth(), top = (overlay.getHeight() - W) / 2;
+        if (ss == null || !ss.ready() || lc == null || g == null || W <= 0) return false;
+        int[] lab = ss.segment(Colour.toF(lc, CS), CS, 6);
+        boolean[] m = StillSeg.regionAt(lab, e.getX() / W, (e.getY() - top) / W, 0.6f);
+        if (m == null) return false;
+        boolean has; synchronized (om) { om.clear(); om.paint(m, g, true); has = om.mask() != null; }
         markMask(has); overlay.postInvalidate();
         return true;
     }
@@ -383,6 +408,9 @@ public class ObjectsActivity extends Activity {
         Image im = r.acquireNextImage(); if (im == null) return;
         try {
             int n = R; byte[] f = square(im, n);
+            Image.Plane[] pl = im.getPlanes();
+            lastColour = Colour.fromYuv(pl[0].getBuffer(), pl[0].getRowStride(), pl[0].getPixelStride(), pl[1].getBuffer(), pl[1].getRowStride(), pl[1].getPixelStride(),
+                    pl[2].getBuffer(), pl[2].getRowStride(), pl[2].getPixelStride(), im.getWidth(), im.getHeight(), sensorOrientation, CS);
             synchronized (frameLock) { if (n != R) return; frames[(int) (fN % MAXF)] = f; frameT[(int) (fN % MAXF)] = SystemClock.elapsedRealtimeNanos(); fN++; }
             // follow the chosen object (every frame, so the motion between views stays small)
             float[] g = ObjectMask.grey(f, n); lastGrey = g;
@@ -430,6 +458,7 @@ public class ObjectsActivity extends Activity {
         // the brain the Learn screen is set to (same Detail and Brain size; null if it was never saved)
         android.content.SharedPreferences lp = getSharedPreferences(LearnActivity.class.getSimpleName(), MODE_PRIVATE);
         shared = SharedSight.load(getFilesDir(), "brain_motion_", lp.getInt("res", 0), lp.getInt("width", 1));
+        still = StillSeg.loadFile(new File(getFilesDir(), "stillseg.bin"));
         brain = new WorldBrain(resIdx, widthIdx, 5, threads);
         DebugReport.log("Objects brain " + WorldBrain.RES_NAMES[resIdx] + " " + WorldBrain.WIDTH_NAMES[widthIdx] + ", " + brain.paramCount() + " parameters, " + ObjectViews.batchFor(resIdx, widthIdx) + " pairs per step");
         File f = brainFile();
@@ -459,7 +488,7 @@ public class ObjectsActivity extends Activity {
     private void loop() {
         WorldBrain b = brain; AudioHead ah = audio; final int B = ObjectViews.batchFor(b.resIdx, b.widthIdx), BA = Math.min(16, Math.max(8, B)); long t0 = SystemClock.elapsedRealtime(), s0 = b.steps(), lastRec = 0, lastEmb = 0, lastSave = SystemClock.elapsedRealtime(); long iter = 0;
         Seg.KMeans km = new Seg.KMeans(5, 0.4f);
-        String label = "", detail = ""; float score = 0; int[] regions = null; float[] heard = null;
+        String label = "", detail = ""; float score = 0; int[] regions = null; int regionsN = WorldBrain.G; float[] heard = null;
         while (running) {
             long now = SystemClock.elapsedRealtime(); long avail; int n = R;
             synchronized (frameLock) { avail = fN; }
@@ -535,7 +564,9 @@ public class ObjectsActivity extends Activity {
                         if (objs.isEmpty()) { label = ""; detail = ""; }
                         else if (best > 0.80f && (objs.size() == 1 || best - second > 0.02f)) { label = bn; detail = String.format(Locale.US, "match %.2f · next %.2f", best, Math.max(0, second)); }
                         else { label = "?"; detail = String.format(Locale.US, "closest: %s (%.2f)", bn, best); }
-                        if (showRegions) {
+                        StillSeg ss = still; byte[] lc = lastColour;
+                        if (showRegions && ss != null && ss.ready() && lc != null) { regions = ss.segment(Colour.toF(lc, CS), CS, 6); regionsN = StillSeg.N; }
+                        else if (showRegions) { regionsN = WorldBrain.G;
                             float[] full = toF(cropBytes(f, n, 0, 0, n, b.S), 1, 0);
                             float[] z = b.describeDeep(full); int C = b.C2, nn = WorldBrain.G * WorldBrain.G;
                             float[][] cells = new float[nn][C]; for (int k = 0; k < nn; k++) { for (int c = 0; c < C; c++) cells[k][c] = z[c * nn + k]; norm(cells[k]); }
@@ -546,7 +577,7 @@ public class ObjectsActivity extends Activity {
                         float[] snd = ah.steps() > 300 ? ear.around(tf - 130_000_000L, loud) : null;
                         if (snd != null && loud[0] > 1.5f) heard = ah.where(b.describe(toF(cropBytes(f, n, 0, 0, n, b.S), 1, 0)), snd);
                     }
-                    Snap s = new Snap(); s.label = label; s.detail = detail; s.score = score; s.regions = regions; s.heard = heard; s.steps = b.steps();
+                    Snap s = new Snap(); s.label = label; s.detail = detail; s.score = score; s.regions = regions; s.regionsN = regionsN; s.heard = heard; s.steps = b.steps();
                     final String hearing = !micOn ? " · not listening (microphone off)" : ah.steps() == 0 ? " · listening" :
                             String.format(Locale.US, " · hearing: matches sights to sounds %.1f× better than chance", ah.lastAcc * BA);
                     double secs = (now - t0) / 1000.0; s.sps = secs > 1 ? (b.steps() - s0) / secs : 0;
@@ -592,9 +623,9 @@ public class ObjectsActivity extends Activity {
         Overlay(Context c) { super(c); }
         @Override protected void onDraw(Canvas cv) {
             Snap s = snap; float W = getWidth(), H = getHeight(), top = (H - W) / 2;   // the analysed centre square
-            if (s.regions != null) { float cs = W / WorldBrain.G;
+            if (s.regions != null) { int G = s.regionsN; float cs = W / G;
                 for (int k = 0; k < s.regions.length; k++) { p.setStyle(Paint.Style.FILL); p.setColor(COL[s.regions[k] % COL.length]);
-                    cv.drawRect((k % WorldBrain.G) * cs, top + (k / WorldBrain.G) * cs, (k % WorldBrain.G + 1) * cs, top + (k / WorldBrain.G + 1) * cs, p); } }
+                    cv.drawRect((k % G) * cs, top + (k / G) * cs, (k % G + 1) * cs, top + (k / G + 1) * cs, p); } }
             if (s.heard != null) { float cs = W / WorldBrain.G, mx = 0; for (float w : s.heard) mx = Math.max(mx, w);
                 for (int k = 0; k < s.heard.length; k++) { float a = s.heard[k] / Math.max(1e-6f, mx); if (a < 0.35f) continue;
                     p.setStyle(Paint.Style.FILL); p.setColor(((int) (150 * a) << 24) | 0xFF9A1F);
@@ -633,7 +664,8 @@ public class ObjectsActivity extends Activity {
             String sub = s.msg != null ? s.msg : s.detail;
             if (sub != null && sub.length() > 0) { float tw = p.measureText(sub); p.setColor(0xCC0B110E); cv.drawRoundRect(W / 2 - tw / 2 - 8 * d, r.bottom + 8 * d, W / 2 + tw / 2 + 8 * d, r.bottom + 30 * d, 8 * d, 8 * d, p);
                 p.setColor(0xFFCFE3D6); cv.drawText(sub, W / 2 - tw / 2, r.bottom + 24 * d, p); }
-            if (s.regions != null) { p.setColor(0xFFCFE3D6); cv.drawText("Regions (experimental): grouped by learned features", 10 * d, top + W + 18 * d, p); }
+            if (s.regions != null) { p.setColor(0xFFCFE3D6); cv.drawText(s.regionsN == StillSeg.N ? "Regions: outlines learned from motion in Learn · tap a thing to choose it"
+                    : "Regions (experimental): grouped by learned features · walk about in Learn to teach better outlines", 10 * d, top + W + 18 * d, p); }
         }
     }
 }
