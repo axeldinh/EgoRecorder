@@ -94,6 +94,28 @@ public final class DebugReport {
         int[] px = v.length >= Colour.K * S * S ? Colour.argb(v, S) : grey(v, S);
         files.put("view_" + name + ".png", png(px, S, S)); return this;
     }
+    /**
+     * The Objects shelf (objects.bin in dir): objects.txt lists each object and its number of views, and objects.png shows
+     * up to 8 of its views in a row (48 px each, one row per object, at most 40 rows), to see what was taught or found.
+     */
+    public DebugReport objects(File dir) {
+        File f = new File(dir, "objects.bin"); if (!f.exists()) return this;
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(new java.io.FileInputStream(f)))) {
+            java.util.List<ObjectViews.Saved> got = ObjectViews.read(in); if (got == null || got.isEmpty()) return this;
+            StringBuilder sb = new StringBuilder(); int rows = Math.min(40, got.size()), C = 48, per = 8, W = per * C;
+            int[] px = new int[W * rows * C]; java.util.Arrays.fill(px, 0xFF000000);
+            for (int r = 0; r < got.size(); r++) {
+                ObjectViews.Saved o = got.get(r); sb.append(r + 1).append(". ").append(o.name).append(" · ").append(o.views.size()).append(" views\n");
+                if (r >= rows) continue;
+                int nv = o.views.size(), show = Math.min(per, nv);
+                for (int k = 0; k < show; k++) { byte[] v = o.views.get(nv == 1 ? 0 : k * (nv - 1) / Math.max(1, show - 1)); int vs = ObjectViews.side(v);
+                    for (int y = 0; y < C; y++) for (int x = 0; x < C; x++) { int g = v[(y * vs / C) * vs + x * vs / C] & 0xFF;
+                        px[(r * C + y) * W + k * C + x] = 0xFF000000 | (g << 16) | (g << 8) | g; } }
+            }
+            files.put("objects.txt", sb.toString().getBytes(StandardCharsets.UTF_8)); files.put("objects.png", png(px, W, rows * C));
+        } catch (IOException | RuntimeException e) { files.put("objects.txt", ("could not read the shelf: " + e).getBytes(StandardCharsets.UTF_8)); }
+        return this;
+    }
     /** A brain's health in info.txt, and the brain itself as brain_<name>.bin when it is at most maxBytes. */
     public DebugReport brain(String name, Brain b, long maxBytes) {
         if (b == null) return this;

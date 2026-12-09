@@ -130,7 +130,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
                  .put("long-term memory", memory == null ? "none" : "on");
                 r.curve("copy", s.hCopy).curve("brain", s.hBrain);
                 r.view("now", s.now, s.S).view("imagined", s.imagined, s.S).view("surprise", s.surprise, s.S);
-                r.brain("learn", b, 16L << 20).folder(Ui.dir());
+                r.brain("learn", b, 16L << 20).objects(Ui.dir()).folder(Ui.dir());
                 File dir = new File(Ui.dir(), "debug"); dir.mkdirs(); File f = new File(dir, DebugReport.fileName("MiniBrain"));
                 try (java.io.OutputStream o = new java.io.FileOutputStream(f)) { r.write(o); }
                 DebugReport.log("debug report saved: " + f);

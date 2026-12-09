@@ -28,9 +28,13 @@ public final class DebugReportTest {
         DebugReport.installCrashHandler(dir);
         Thread.getDefaultUncaughtExceptionHandler().uncaughtException(new Thread("worker"), new IllegalStateException("boom"));
 
+        // a shelf with two objects (64 px views), to be shown in objects.png / objects.txt
+        java.util.List<String> on = java.util.Arrays.asList("Thing 1", "mug"); java.util.List<java.util.List<byte[]>> ov = new java.util.ArrayList<>();
+        for (int o = 0; o < 2; o++) { java.util.List<byte[]> l = new java.util.ArrayList<>(); for (int k = 0; k < 3 + 7 * o; k++) { byte[] v = new byte[64 * 64]; java.util.Arrays.fill(v, (byte) (40 * k)); l.add(v); } ov.add(l); }
+        try (java.io.DataOutputStream o = new java.io.DataOutputStream(new java.io.FileOutputStream(new java.io.File(dir, "objects.bin")))) { ObjectViews.write(o, on, ov); }
         DebugReport rep = new DebugReport("Test").put("steps", b.steps())
                 .curve("copy", new float[]{1, 2, 3}).curve("motion", new float[]{0.5f, 0.25f})
-                .view("now", x, S).view("surprise", new float[S * S], S).brain("motion", b, 16L << 20).brain("big", b, 10).folder(dir);
+                .view("now", x, S).view("surprise", new float[S * S], S).brain("motion", b, 16L << 20).brain("big", b, 10).objects(dir).folder(dir);
         byte[] zip = rep.toBytes();
         Map<String, byte[]> e = new HashMap<>();
         try (ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(zip))) { ZipEntry en; while ((en = z.getNextEntry()) != null) e.put(en.getName(), z.readAllBytes()); }
@@ -47,6 +51,10 @@ public final class DebugReportTest {
         Brain back = new Brain(0, 0, 9, 1);
         if (!back.load(new DataInputStream(new ByteArrayInputStream(e.get("brain_motion.bin"))))) fail("brain does not load back");
         for (int k = 0; k < b.P.length; k++) if (back.P[k] != b.P[k]) fail("brain differs after loading");
+        String objs = new String(e.getOrDefault("objects.txt", new byte[0]), StandardCharsets.UTF_8);
+        java.awt.image.BufferedImage sheet = e.containsKey("objects.png") ? javax.imageio.ImageIO.read(new ByteArrayInputStream(e.get("objects.png"))) : null;
+        if (!objs.contains("1. Thing 1 · 3 views") || !objs.contains("2. mug · 10 views")) fail("objects.txt wrong:\n" + objs);
+        if (sheet == null || sheet.getWidth() != 8 * 48 || sheet.getHeight() != 2 * 48 || (sheet.getRGB(48 + 5, 5) & 0xFF) != 40) fail("objects.png wrong");
         System.out.print(info);
         b.shutdown(); back.shutdown();
         System.out.println("OK"); System.exit(0);

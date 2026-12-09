@@ -296,7 +296,7 @@ public class ObjectsActivity extends Activity {
         Obj best = null; float bs = -1; for (Obj o : objs) { float s = likeness(em, o.emb); if (s > bs) { bs = s; best = o; } }
         String msg;
         synchronized (objLock) {
-            if (best != null && bs >= SAME_THING) { best.views.addAll(t.views); while (best.views.size() > 200) best.views.remove(0); best.emb = null; msg = "Saw “" + best.name + "” again: " + t.views.size() + " more views"; }
+            if (best != null && (bs >= SAME_THING || (unnamed(best) && bs >= SAME_FOUND))) { best.views.addAll(t.views); while (best.views.size() > 200) best.views.remove(0); best.emb = null; msg = "Saw “" + best.name + "” again: " + t.views.size() + " more views"; }
             else { int k = 1; while (true) { String nm = "Thing " + k; boolean used = false; for (Obj o : objects) if (o.name.equalsIgnoreCase(nm)) used = true; if (!used) break; k++; }
                 Obj o = new Obj(); o.name = "Thing " + k; o.views.addAll(t.views); o.emb = em; objects.add(o); discovered++; msg = "Found a new thing: “" + o.name + "” (" + t.views.size() + " views). Tap it on the shelf to name it."; }
         }
@@ -305,6 +305,11 @@ public class ObjectsActivity extends Activity {
     }
     /** views of a found thing this alike (likeness) to a known object's are taken as the same thing */
     static final float SAME_THING = 0.85f;
+    /** ...and this alike to a thing found earlier and not named yet. Walking around one object, Discover tends to find it
+     *  again and again; on a phone the repeats were 0.80–0.82 alike, just short of SAME_THING, and filled the shelf with
+     *  "Thing 1…9" in a minute. Named objects keep the stricter bar, so a found thing isn't wrongly added to them. */
+    static final float SAME_FOUND = 0.78f;
+    static boolean unnamed(Obj o) { return o.name.matches("Thing \\d+"); }
 
     private void Toast(String s) { runOnUiThread(() -> android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show()); }
 
