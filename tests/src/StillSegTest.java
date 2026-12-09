@@ -75,7 +75,26 @@ public class StillSegTest {
             if (!ok || !java.util.Arrays.equals(motion.segment(v, S, 6), back.segment(v, S, 6))) { System.out.println("FAIL: save/load changed the learner"); System.exit(1); }
             System.out.printf("saved size: %d bytes%n", bo.size());
         } catch (java.io.IOException e) { throw new RuntimeException(e); }
-        boolean ok = th[2] > th[0] + 0.05 && th[2] > th[1] + 0.05 && bF[2] > bF[0] && bF[2] > bF[1];
+        // still camera (desktop webcam): only the thing moving by itself is outlined, so learn only around it
+        StillSeg cam = new StillSeg(1); int camLessons = 0;
+        for (int ep = 0; ep < 2; ep++) for (int sc = 0; sc < train; sc++) {
+            SegSynth w = new SegSynth(S, focal, 20000 + sc); int[] ids = new int[S * S];
+            float[] prev = w.render(ids, 0.01f); ParallaxSeg ps = new ParallaxSeg(6);
+            for (int st = 0; st < 4; st++) { w.move(0f, 0f); float[] cur = w.render(ids, 0.01f);
+                ParallaxSeg.Result r = ps.update(prev, cur, S, focal, null, true);
+                int[] care = StillSeg.nearMoving(r.moving, 3);
+                if (st >= 1 && care != null && !Float.isNaN(cam.learn(cur, S, r.labels, care))) camLessons++;
+                prev = cur; }
+        }
+        double cStill = 0, cBf = 0; int cn = 0;
+        for (int sc = 0; sc < test; sc++) { SegSynth w = new SegSynth(S, focal, 90000 + sc); int[] ids = new int[S * S];
+            float[] v = w.render(ids, 0.01f); int[] l = StillSeg.at(cam.segment(v, S, 6), S);
+            float[] b = SegSynth.bestIoU(ids, l, S); for (int o = 0; o < 2; o++) if (!Float.isNaN(b[o])) { cStill += b[o]; cn++; }
+            cBf += SegSynth.boundaryF1(SegSynth.edges(l, S), SegSynth.edges(ids, S), S, 2); }
+        cStill /= Math.max(1, cn); cBf /= test;
+        System.out.printf("Still camera (webcam), taught only around what moves by itself (%d lessons): still IoU %.3f, edge F1 %.3f%n", camLessons, cStill, cBf);
+        boolean ok = th[2] > th[0] + 0.05 && th[2] > th[1] + 0.05 && bF[2] > bF[0] && bF[2] > bF[1]
+            && cStill > still[0] / Math.max(1, ns[0]) + 0.1 && cBf > bF[0] + 0.1;
         if (!ok) { System.out.println("FAIL: motion-taught StillSeg doesn't clearly beat colour k-means / untrained on still views"); System.exit(1); }
         System.out.println("OK");
     }

@@ -41,7 +41,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
 
     private final Webcam cam;
     private final JComboBox<String> detail = new JComboBox<>(Brain.RES_NAMES), size = new JComboBox<>(Brain.WIDTH_NAMES);
-    private final JButton pauseBtn = Ui.pill("Pause", false), gpuBtn = Ui.pill("GPU", false), imagineBtn = Ui.pill("Imagine the next 5 s", false), freshBtn = Ui.pill("New brain", false), debugBtn = Ui.pill("Debug report", false), hybridBtn = Ui.pill("Learning: pixels", false);
+    private final JButton pauseBtn = Ui.pill("Pause", false), gpuBtn = Ui.pill("GPU", false), imagineBtn = Ui.pill("Imagine the next 5 s", false), freshBtn = Ui.pill("New brain", false), debugBtn = Ui.pill("Debug report", false), outlineBtn = Ui.pill("Outlines", false), hybridBtn = Ui.pill("Learning: pixels", false);
     private final Dash dash = new Dash();
 
     private final Object frameLock = new Object();
@@ -56,11 +56,30 @@ final class LearnView extends JPanel implements Webcam.Listener {
     private final Random rnd = new Random();
     /** long-term memory: moments drawn evenly from everything seen; a share of every batch is replayed from it */
     private volatile Reservoir memory;
+    private volatile boolean outlines;
+    /** Outlines of still things in one view (StillSeg), taught by the outlines of what moves in front of the camera; one for
+     *  every Detail and Brain size, kept in ~/MiniBrain/stillseg.bin and not erased by "New brain". */
+    private StillSeg stillSeg;
+    private File stillFile() { return new File(Ui.dir(), "stillseg.bin"); }
+    private synchronized StillSeg stillSeg() {
+        if (stillSeg == null) {
+            stillSeg = new StillSeg(1);
+            if (stillFile().exists()) try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(stillFile())))) {
+                if (!stillSeg.load(in)) stillSeg = new StillSeg(1);
+            } catch (Exception e) { stillSeg = new StillSeg(1); DebugReport.log("could not load the still outlines", e); }
+        }
+        return stillSeg;
+    }
+    private void saveStillSeg() {
+        StillSeg ss = stillSeg; if (ss == null || ss.steps() == 0) return;
+        synchronized (ss) { try { BrainBackup.atomic(stillFile(), ss::save); } catch (Exception e) { DebugReport.log("could not save the still outlines", e); } }
+    }
 
     static final class Snap {
         float[] now, imagined, surprise, filters; int S, C1, res, width, batch = 1; long steps; double sps;
         float[] hCopy = new float[0], hBrain = new float[0]; double eCopy, eBrain; String engine = "", msg = "Show it something that moves.";
         float[][] dream; long dreamStart;
+        int[] regions, moving;   // outlines (S×S labels) and what moves by itself (S×S 0/1), or null
     }
     private volatile Snap snap = new Snap();
 
@@ -68,10 +87,13 @@ final class LearnView extends JPanel implements Webcam.Listener {
         this.cam = cam;
         setLayout(new BorderLayout()); setBackground(Ui.BG);
         resIdx = Math.min(Brain.RES.length - 1, Ui.PREFS.getInt("res", 1)); widthIdx = Math.min(Brain.WIDTHS.length - 1, Ui.PREFS.getInt("width", 1));
-        useGpu = Ui.PREFS.getBoolean("gpu", true); hybrid = Ui.PREFS.getBoolean("hybrid", false);
+        useGpu = Ui.PREFS.getBoolean("gpu", true); hybrid = Ui.PREFS.getBoolean("hybrid", false); outlines = Ui.PREFS.getBoolean("outlines", true);
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 8)); bar.setBackground(Ui.PANEL);
         bar.add(Ui.label("Detail", Ui.MUTED, 12)); bar.add(detail); bar.add(Ui.label("Brain size", Ui.MUTED, 12)); bar.add(size);
-        bar.add(gpuBtn); bar.add(pauseBtn); bar.add(imagineBtn); bar.add(freshBtn); bar.add(hybridBtn); bar.add(debugBtn);
+        bar.add(gpuBtn); bar.add(pauseBtn); bar.add(imagineBtn); bar.add(freshBtn); bar.add(hybridBtn); bar.add(outlineBtn); bar.add(debugBtn);
+        markOutlines();
+        outlineBtn.setToolTipText("White lines where one thing ends and another starts, pink over what moves by itself. Still things are outlined by a small learner taught by the outlines of what moves in front of the camera.");
+        outlineBtn.addActionListener(e -> { outlines = !outlines; Ui.PREFS.putBoolean("outlines", outlines); markOutlines(); dash.repaint(); });
         markHybrid();
         hybridBtn.setToolTipText("Hybrid: besides drawing the next view, the brain predicts how it will itself describe it (JEPA-style). Recognises objects a bit better, predicts pixels a bit worse; processor only. Same brain: use New brain for a clean comparison.");
         hybridBtn.addActionListener(e -> { hybrid = !hybrid; Ui.PREFS.putBoolean("hybrid", hybrid); markHybrid(); DebugReport.log("learning switched to " + (hybrid ? "hybrid" : "pixels")); restart(true); });
@@ -119,6 +141,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
             javax.swing.SwingUtilities.invokeLater(() -> { debugBtn.setEnabled(true); JOptionPane.showMessageDialog(this, m, "Debug report", JOptionPane.INFORMATION_MESSAGE); });
         }, "debug-report").start();
     }
+    private void markOutlines() { outlineBtn.setText(outlines ? "Outlines: on" : "Outlines: off"); Ui.style(outlineBtn, outlines); }
     private void markHybrid() { hybridBtn.setText(hybrid ? "Learning: hybrid" : "Learning: pixels"); Ui.style(hybridBtn, hybrid); }
     private void markGpu() { boolean has = DesktopGpu.available() || MetalBrain.OK; gpuBtn.setText(useGpu && has ? "GPU: on" : "GPU: off"); Ui.style(gpuBtn, useGpu && has); }
 
@@ -156,6 +179,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
             try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(historyFile())))) {
                 o.writeInt(s.hCopy.length); for (float v : s.hCopy) o.writeFloat(v); for (float v : s.hBrain) o.writeFloat(v);
             } catch (Exception ignored) { }
+            saveStillSeg();
             Reservoir mem = memory;
             if (mem != null) try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(memoryFile())))) { mem.save(o); } catch (Exception ignored) { }
         }
@@ -272,6 +296,9 @@ final class LearnView extends JPanel implements Webcam.Listener {
         float[] hC = prev.hCopy, hB = prev.hBrain; String msg = prev.msg; float[] zero = new float[Brain.A];
         float[][] dream = null; long dreamStart = 0;
         final Guard guard = new Guard(br);   // if learning blows up (NaN), go back to the last good copy and slow down
+        final ParallaxSeg pseg = new ParallaxSeg(6);   // what moves by itself in front of the still camera
+        final StillSeg still = stillSeg();             // taught by pseg's outlines of what moves, outlines still things too
+        String segNote = "";
         long offered; synchronized (frameLock) { offered = fN - 1; }   // frames up to here have been offered to long-term memory
         while (training) {
             long now = System.currentTimeMillis(); long avail; synchronized (frameLock) { avail = fN; }
@@ -326,7 +353,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
                     if (steps % 10 == 0 || now - lastHist > 2000) { lastHist = now; hC = append(hC, (float) eC); hB = append(hB, (float) eB); }
                     if (now - lastSave > 120_000) {   // every 2 minutes, so a crash loses at most that much
                         lastSave = now;
-                        try { if (gb != null) gb.syncAll(); if (br.finite()) BrainBackup.atomic(brainFile(), br::save); } catch (Exception e) { DebugReport.log("periodic save failed", e); }
+                        try { if (gb != null) gb.syncAll(); if (br.finite()) BrainBackup.atomic(brainFile(), br::save); saveStillSeg(); } catch (Exception e) { DebugReport.log("periodic save failed", e); }
                     }
                 }
             }
@@ -346,9 +373,22 @@ final class LearnView extends JPanel implements Webcam.Listener {
                     float[] c = Colour.toF(cur, br.S), o = Colour.toF(oldAhead != null && oldAhead.length == old.length ? oldAhead : old, br.S);
                     try { sn.imagined = gb != null ? gb.predict(o, zero) : br.predict(o, zero); } catch (RuntimeException e) { return; }
                     sn.now = c; sn.surprise = Colour.surprise(sn.imagined, c, br.S);
+                    if (outlines) {
+                        // A webcam doesn't move: only what moves by itself shows where it ends. Teach the still-view learner
+                        // there, and only there (elsewhere "no edge" just means "nothing moved"); once it has learned enough,
+                        // it outlines the still things too.
+                        ParallaxSeg.Result pr = pseg.update(Colour.toF(old, br.S), c, br.S, 1f, null, true);
+                        sn.moving = pr.at(pr.moving, br.S);
+                        int[] care = StillSeg.nearMoving(pr.moving, 3);
+                        synchronized (still) {
+                            if (care != null && pseg.calls >= 2) still.learn(c, br.S, pr.labels, care);
+                            sn.regions = still.steps() >= StillSeg.READY ? StillSeg.at(still.segment(c, br.S, 6), br.S) : pr.at(pr.labels, br.S);
+                            segNote = still.steps() < StillSeg.READY ? String.format(Locale.US, " · still outlines: learning from what moves %d/%d", still.steps(), StillSeg.READY) : " · outlines from the still view";
+                        }
+                    } else segNote = "";
                 }
                 try { sn.filters = gb != null ? gb.firstFilters() : br.firstFilters(); } catch (RuntimeException e) { return; }
-                sn.S = br.S; sn.C1 = br.C1; sn.res = resIdx; sn.width = widthIdx; sn.batch = B; sn.engine = engine + guard.note() + (br.latent() ? String.format(Locale.US, " · hybrid learning, latent error %.3f", br.latentLoss()) : ""); sn.steps = steps;
+                sn.S = br.S; sn.C1 = br.C1; sn.res = resIdx; sn.width = widthIdx; sn.batch = B; sn.engine = engine + guard.note() + segNote + (br.latent() ? String.format(Locale.US, " · hybrid learning, latent error %.3f", br.latentLoss()) : ""); sn.steps = steps;
                 double secs = (now - t0) / 1000.0; sn.sps = secs > 1 ? (steps - s0) / secs : 0;
                 sn.hCopy = hC; sn.hBrain = hB; sn.eCopy = eC; sn.eBrain = eB; sn.msg = msg; sn.dream = dream; sn.dreamStart = dreamStart;
                 snap = sn; dash.repaint();
@@ -405,6 +445,7 @@ final class LearnView extends JPanel implements Webcam.Listener {
             String[] names = {"Sees now", "Imagined 0.2 s ago", "Surprise"};
             float[][] vs = {s.now, s.imagined, s.surprise};
             for (int i = 0; i < 3; i++) view(g, vs[i] != null && s.S > 0 && vs[i].length >= s.S * s.S ? Ui.img(vs[i], s.S, i == 2) : null, x0 + i * (tw + gap), y, tw, names[i]);
+            if (outlines && s.now != null) outline(g, s, x0, y, tw);
             y += tw + 30;
             int ch = Math.max(80, H - y - 150);
             text(g, "Prediction error (lower is better)", x0, y, Ui.TEXT, 13, true); y += 8;
@@ -436,6 +477,16 @@ final class LearnView extends JPanel implements Webcam.Listener {
                 }
             }
         }
+    }
+    /** white lines where the region changes, pink over what moves by itself, on a view drawn at (x, y), side w */
+    static void outline(Graphics2D g, Snap s, int x, int y, int w) {
+        int S = s.S; float cs = w / (float) S;
+        if (s.moving != null && s.moving.length == S * S) { g.setColor(new Color(255, 79, 163, 90));
+            for (int q = 0; q < S * S; q++) if (s.moving[q] != 0) g.fillRect(x + (int) (q % S * cs), y + (int) (q / S * cs), (int) Math.ceil(cs), (int) Math.ceil(cs)); }
+        if (s.regions != null && s.regions.length == S * S) { g.setColor(Color.WHITE); int line = Math.max(1, Math.round(cs / 3));
+            for (int yy = 0; yy < S; yy++) for (int xx = 0; xx < S; xx++) { int q = yy * S + xx;
+                if (xx < S - 1 && s.regions[q] != s.regions[q + 1]) g.fillRect(x + (int) ((xx + 1) * cs) - line / 2, y + (int) (yy * cs), line, (int) Math.ceil(cs));
+                if (yy < S - 1 && s.regions[q] != s.regions[q + S]) g.fillRect(x + (int) (xx * cs), y + (int) ((yy + 1) * cs) - line / 2, (int) Math.ceil(cs), line); } }
     }
     static String human(long n) { return n >= 1_000_000 ? String.format(Locale.US, "%.1fM", n / 1e6) : n >= 1000 ? (n / 1000) + "k" : String.valueOf(n); }
 }

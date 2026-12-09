@@ -119,6 +119,15 @@ public final class StillSeg {
         return ParallaxSeg.graphSegment(e[0], e[1], N, kThresh, Math.max(4, N * N / 60), maxRegions);
     }
 
+    /** 1 within r pixels of a moving pixel (moving: N×N 0/1, as {@link ParallaxSeg.Result#moving}); null if nothing moves */
+    public static int[] nearMoving(int[] moving, int r) {
+        if (moving == null || moving.length != N * N) return null;
+        int[] o = new int[N * N]; boolean any = false;
+        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) { if (moving[y * N + x] == 0) continue; any = true;
+            for (int yy = Math.max(0, y - r); yy <= Math.min(N - 1, y + r); yy++) for (int xx = Math.max(0, x - r); xx <= Math.min(N - 1, x + r); xx++) o[yy * N + xx] = 1; }
+        return any ? o : null;
+    }
+
     /** labels N×N scaled to S×S (nearest) */
     public static int[] at(int[] map, int S) {
         int[] o = new int[S * S];
@@ -131,7 +140,14 @@ public final class StillSeg {
      * at N = 32). Pairs within 2 pixels of the border are skipped (the motion there is guessed from inside). Edges are
      * rare, so they count as much in total as the pairs without an edge. Returns the loss, or NaN if skipped.
      */
-    public float learn(float[] view, int S, int[] labels) {
+    public float learn(float[] view, int S, int[] labels) { return learn(view, S, labels, null); }
+
+    /**
+     * As above, but only pairs where care (N×N, 0/1) is set on either side are learned from. With a still camera (desktop
+     * webcam) only things moving by themselves are outlined: elsewhere, "no edge found" only means "nothing moved", so
+     * learn only around what moved ({@link #nearMoving}).
+     */
+    public float learn(float[] view, int S, int[] labels, int[] care) {
         if (labels == null || labels.length != N * N) return Float.NaN;
         int regions = 0; for (int l : labels) regions = Math.max(regions, l + 1);
         if (regions < 2) return Float.NaN;   // nothing was found: says nothing about where edges are
@@ -142,11 +158,12 @@ public final class StillSeg {
             int i = y * N + x;
             for (int d = 0; d < 2; d++) {
                 boolean right = d == 0; int j = right ? i + 1 : i + N;
+                if (care != null && care[i] == 0 && care[j] == 0) continue;
                 float[] in = new float[IN]; pairInput(c, x, y, right, in);
                 ins[m] = in; tg[m] = labels[i] != labels[j] ? 1f : 0f; if (tg[m] > 0) pos++; m++;
             }
         }
-        if (pos == 0 || pos == m) return Float.NaN;
+        if (pos == 0 || pos == m) return Float.NaN;   // (also when care left nothing)
         float wPos = 0.5f * m / pos, wNeg = 0.5f * m / (m - pos);
         float[] gW1 = new float[W1.length], gb1 = new float[H], gW2 = new float[H]; float gb2 = 0;
         float[] h = new float[H]; double loss = 0;
